@@ -18,7 +18,7 @@ Replaces Stata `mmqreg`, `xtqreg`, `ivqreg2`, and `qregpd` workflows with Class 
   - Preserves nonseparable rank similarity across panel units without imposing additive fixed effects, using within-unit orthogonalized instrument moments and global quantile-level identification.
   - **Smoothed 2-Step GMM** (continuation Levenberg-Marquardt + panel-unit cluster sandwich VCE) and **Adaptive Parallel Multi-Chain MCMC** (`std::thread::scope`, Haario adaptive Metropolis-Hastings targeting 23.4% acceptance rate, Gelman-Rubin $\hat{R}$ convergence diagnostic) plus optional parallel panel-cluster bootstrap SEs.
 - **Apple Silicon ARM64+NEON Mach-O Kernel (`silicon/kernel_mmqreg.py`):**
-  - Emits `build/silicon_mmqreg` (`16,635` bytes, `2,556` instructions, `94` 128-bit NEON `.2d` instructions, `movi.2d #0`, `svc #0x80` direct XNU syscalls, `CNTVCT_EL0` cycle timing, empty `nm -u`, valid ad-hoc `LC_CODE_SIGNATURE`).
+  - Emits `build/silicon_mmqreg` (`16,635` bytes, `2,620` instructions, `94` 128-bit NEON `.2d` instructions, `movi.2d #0`, `svc #0x80` direct XNU syscalls, `CNTVCT_EL0` cycle timing, empty `nm -u`, valid ad-hoc `LC_CODE_SIGNATURE`).
 
 ## Measured Scale Benchmark (`mmqreg_scale_50k`, Apple M5)
 
@@ -26,11 +26,11 @@ Workload: $N = 50{,}000$ observations, $K = 6$ regressors, $Q = 3$ quantiles ($\
 
 | Engine | Median (ms) | Peak RSS (MiB) | Speedup vs R | Speedup vs Python |
 |---|---:|---:|---:|---:|
-| Raw ARM64+NEON Mach-O (`build/silicon_mmqreg`) | 34.49 | 17.08 | 20.66x | 3.31x |
-| C `-O3 -mcpu=native -lm` (`build/c_mmqreg`) | 42.75 | 17.00 | 16.67x | 2.67x |
-| Pure Rust `std`-only (`mmqreg bench-bin`) | 54.92 | 31.03 | 12.98x | 2.08x |
-| Python NumPy | 114.19 | 47.95 | 6.24x | 1.00x |
-| R `fixest::feols` (`nthreads=1`) | 712.70 | 160.53 | 1.00x | 0.16x |
+| Raw ARM64+NEON Mach-O (`build/silicon_mmqreg`) | 16.79 | 17.08 | 23.39x | 3.94x |
+| C `-O3 -mcpu=native -lm` (`build/c_mmqreg`) | 21.44 | 17.00 | 18.32x | 3.08x |
+| Pure Rust `std`-only (`mmqreg bench-bin`) | 26.00 | 31.02 | 15.10x | 2.54x |
+| Python NumPy | 66.11 | 48.03 | 5.94x | 1.00x |
+| R `fixest::feols` (`nthreads=1`) | 392.69 | 158.27 | 1.00x | 0.17x |
 
 - **Class A Numerical Parity (`mmqreg_scale_50k`):** `max_abs_diff = 0.000e+00`, `max_rel_diff = 0.000e+00` across Silicon, C `-O3`, and Pure Rust.
 
