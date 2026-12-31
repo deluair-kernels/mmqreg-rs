@@ -1,0 +1,9 @@
+[package]
+name = "mmqreg-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust std-only Machado-Santos Silva mmqreg/xtqreg with HDFE, Chernozhukov-Hansen ivqreg2 with weak-IV dual inference, and Powell qregpd panel QTE"
+
+[dependencies]

@@ -1,0 +1,82 @@
+{
+  "repo": "mmqreg-rs",
+  "crate": "mmqreg",
+  "domain": "econometrics",
+  "measured_at_utc": "2026-12-31T01:49:44.535754+00:00",
+  "primary_host": "m5",
+  "dataset": {
+    "name": "mmqreg_scale_50k",
+    "n_obs": 50000,
+    "n_features": 6,
+    "n_quantiles": 3,
+    "threads": 1
+  },
+  "engines": {
+    "rust_m5": {
+      "median_ms": 54.9228,
+      "scale_ms_median": 54.9228,
+      "peak_rss_mib": 31.031
+    },
+    "silicon_m5": {
+      "median_ms": 34.4884,
+      "scale_ms_median": 34.4884,
+      "peak_rss_mib": 17.078
+    },
+    "c_m5": {
+      "median_ms": 42.7544,
+      "scale_ms_median": 42.7544,
+      "peak_rss_mib": 17.0
+    },
+    "python_m5": {
+      "median_ms": 114.1881,
+      "scale_ms_median": 114.1881,
+      "peak_rss_mib": 47.953
+    },
+    "r_m5": {
+      "median_ms": 712.6988,
+      "scale_ms_median": 712.6988,
+      "peak_rss_mib": 160.531
+    }
+  },
+  "workloads": {
+    "scale": {
+      "raw_arm64": {
+        "median_ms": 34.4884,
+        "peak_rss_mib": 17.078
+      },
+      "rust": {
+        "median_ms": 54.9228,
+        "peak_rss_mib": 31.031
+      },
+      "c_o3": {
+        "median_ms": 42.7544,
+        "peak_rss_mib": 17.0
+      },
+      "python": {
+        "median_ms": 114.1881,
+        "peak_rss_mib": 47.953
+      },
+      "r": {
+        "median_ms": 712.6988,
+        "peak_rss_mib": 160.531
+      }
+    }
+  },
+  "speedups": {
+    "rust_vs_python": 2.08,
+    "rust_vs_r": 12.98,
+    "silicon_vs_python": 3.31,
+    "silicon_vs_r": 20.66,
+    "silicon_vs_c": 1.24
+  },
+  "parity": {
+    "max_abs_diff": 0.0,
+    "max_rel_diff": 0.0
+  },
+  "silicon": {
+    "binary_bytes": 16635,
+    "binary_kib": 16.25,
+    "instructions": 2556,
+    "neon_instructions": 94
+  }
+}

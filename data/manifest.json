@@ -1,0 +1,20 @@
+{
+  "format": "MMQREG01",
+  "files": [
+    {
+      "file": "data/mmqreg_odd_1k.bin",
+      "size_bytes": 52140,
+      "sha256": "53e96bddf55f6adb263cd18b7c2f643d464934012a46292a700c2c0e81bc7aca"
+    },
+    {
+      "file": "data/mmqreg_parity_2k.bin",
+      "size_bytes": 120088,
+      "sha256": "cc8a5023e082627cc7b9626c6acbe7c0563d9f96268a9b6450775d16198fe315"
+    },
+    {
+      "file": "data/mmqreg_scale_50k.bin",
+      "size_bytes": 3400088,
+      "sha256": "5d13026dc754498ca6c1d4515359f69dec9bb193207432af10d1b50ae13bb2c1"
+    }
+  ]
+}
