@@ -319,4 +319,35 @@ def test_malformed_and_truncated_input_guards(tmp_path: pathlib.Path) -> None:
     for case_path in cases:
         for binary_cmd in ([str(SILICON_BIN)], [str(C_BIN)], [str(RUST_BIN), "bench-bin"]):
             proc = subprocess.run([*binary_cmd, str(case_path)], check=False, capture_output=True, text=True)
-            assert proc.returncode != 0, f"{binary_cmd} accepted malformed/singular {case_path.name}"
+            assert proc.returncode > 0, f"{binary_cmd} crashed/accepted {case_path.name} (rc={proc.returncode})"
+
+    # Integer-overflow & huge-cardinality headers (must exit > 0 cleanly, never SIGSEGV/panic!)
+    overflow_specs = [
+        ("overflow_kn.bin", struct.pack("<8s7Q", b"MMQREG01", 4, 1 << 61, 1, 1, 1, 1, 1) + b"\x00" * 88),
+        ("overflow_q.bin", struct.pack("<8s7Q", b"MMQREG01", 4, 1, 1 << 61, 1, 1, 1, 1) + b"\x00" * 120),
+        ("overflow_n.bin", struct.pack("<8s7Q", b"MMQREG01", 1 << 61, 1, 1, 1, 1, 1, 1) + b"\x00" * 88),
+        (
+            "overflow_g1.bin",
+            struct.pack("<8s7Q", b"MMQREG01", 4, 1, 1, 1 << 61, 1, 1, 1)
+            + np.array([0.5], dtype="<f8").tobytes()
+            + np.zeros(4, dtype="<f8").tobytes()
+            + np.zeros(4, dtype="<f8").tobytes()
+            + np.zeros(12, dtype="<u4").tobytes(),
+        ),
+        (
+            "overflow_gcl.bin",
+            struct.pack("<8s7Q", b"MMQREG01", 4, 1, 1, 1, 1, 1 << 61, 1)
+            + np.array([0.5], dtype="<f8").tobytes()
+            + np.zeros(4, dtype="<f8").tobytes()
+            + np.zeros(4, dtype="<f8").tobytes()
+            + np.zeros(12, dtype="<u4").tobytes(),
+        ),
+    ]
+    for name, raw_bytes in overflow_specs:
+        ov_path = tmp_path / name
+        ov_path.write_bytes(raw_bytes)
+        for binary_cmd in ([str(SILICON_BIN)], [str(C_BIN)], [str(RUST_BIN), "bench-bin"]):
+            proc = subprocess.run([*binary_cmd, str(ov_path)], check=False, capture_output=True, text=True)
+            assert proc.returncode > 0, (
+                f"{binary_cmd} crashed/accepted overflow header {name} (rc={proc.returncode})"
+            )

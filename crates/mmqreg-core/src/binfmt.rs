@@ -90,29 +90,58 @@ pub fn parse_mmqreg_binary(raw: &[u8]) -> Result<MmqregBinaryFixture> {
             "invalid MMQREG01 magic header".into(),
         ));
     }
-    let read_u64 = |off: usize| -> usize {
+    let read_u64 = |off: usize| -> u64 {
         let mut arr = [0u8; 8];
         arr.copy_from_slice(&raw[off..off + 8]);
-        u64::from_le_bytes(arr) as usize
+        u64::from_le_bytes(arr)
     };
-    let n = read_u64(8);
-    let k = read_u64(16);
-    let q = read_u64(24);
-    let g1 = read_u64(32);
-    let g2 = read_u64(40);
-    let gcl = read_u64(48);
-    let max_iters = read_u64(56);
+    let to_usize = |v: u64, label: &str| -> Result<usize> {
+        usize::try_from(v)
+            .map_err(|_| MmqregError::ParseError(format!("{label} overflows platform usize")))
+    };
+    let n = to_usize(read_u64(8), "n")?;
+    let k = to_usize(read_u64(16), "k")?;
+    let q = to_usize(read_u64(24), "q")?;
+    let g1 = to_usize(read_u64(32), "g1")?;
+    let g2 = to_usize(read_u64(40), "g2")?;
+    let gcl = to_usize(read_u64(48), "gcl")?;
+    let max_iters = to_usize(read_u64(56), "max_iters")?;
 
+    const MAX_CARD: usize = 1 << 23;
+    const MAX_K: usize = 4096;
     if n < 3 || k == 0 || q == 0 || g1 == 0 || g2 == 0 || gcl == 0 || max_iters == 0 {
         return Err(MmqregError::ParseError(
             "invalid dimensions in MMQREG01 header".into(),
         ));
     }
+    if k > MAX_K
+        || g1 > MAX_CARD
+        || g2 > MAX_CARD
+        || gcl > MAX_CARD
+        || gcl.checked_mul(k).is_none_or(|v| v > (1 << 24))
+    {
+        return Err(MmqregError::ParseError(
+            "MMQREG01 header cardinality or regressor count exceeds safe bounds".into(),
+        ));
+    }
+    let q_bytes = q
+        .checked_mul(8)
+        .ok_or_else(|| MmqregError::ParseError("q_bytes overflow".into()))?;
+    let y_bytes = n
+        .checked_mul(8)
+        .ok_or_else(|| MmqregError::ParseError("y_bytes overflow".into()))?;
+    let x_bytes = k
+        .checked_mul(n)
+        .and_then(|kn| kn.checked_mul(8))
+        .ok_or_else(|| MmqregError::ParseError("x_bytes overflow".into()))?;
+    let id_bytes = n
+        .checked_mul(12)
+        .ok_or_else(|| MmqregError::ParseError("id_bytes overflow".into()))?;
     let expected = 64usize
-        .checked_add(q * 8)
-        .and_then(|v| v.checked_add(n * 8))
-        .and_then(|v| v.checked_add(k * n * 8))
-        .and_then(|v| v.checked_add(n * 4 * 3))
+        .checked_add(q_bytes)
+        .and_then(|v| v.checked_add(y_bytes))
+        .and_then(|v| v.checked_add(x_bytes))
+        .and_then(|v| v.checked_add(id_bytes))
         .ok_or_else(|| MmqregError::ParseError("fixture size overflow".into()))?;
     if raw.len() != expected {
         return Err(MmqregError::ParseError(format!(

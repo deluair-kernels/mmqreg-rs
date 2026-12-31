@@ -177,24 +177,52 @@ int main(int argc, char **argv) {
     }
     uint64_t hdr[7];
     memcpy(hdr, buf + 8, 56);
-    size_t n = (size_t)hdr[0];
-    size_t k = (size_t)hdr[1];
-    size_t q = (size_t)hdr[2];
-    size_t g1 = (size_t)hdr[3];
-    size_t g2 = (size_t)hdr[4];
-    size_t gcl = (size_t)hdr[5];
-    size_t max_iters = (size_t)hdr[6];
+    uint64_t n64 = hdr[0];
+    uint64_t k64 = hdr[1];
+    uint64_t q64 = hdr[2];
+    uint64_t g1_64 = hdr[3];
+    uint64_t g2_64 = hdr[4];
+    uint64_t gcl_64 = hdr[5];
+    uint64_t max_iters_64 = hdr[6];
 
-    if (n < 3 || k == 0 || q == 0 || g1 == 0 || g2 == 0 || gcl == 0 || max_iters == 0) {
+    const uint64_t MAX_CARD = (1ULL << 23);
+    const uint64_t MAX_K = 4096ULL;
+    if (n64 < 3 || k64 == 0 || q64 == 0 || g1_64 == 0 || g2_64 == 0 || gcl_64 == 0 || max_iters_64 == 0) {
         munmap(mapped, fsize);
         return 4;
     }
-    size_t expected = 64 + q * 8 + n * 8 + k * n * 8 + n * 4 * 3;
-    if (fsize != expected) {
+    if (k64 > MAX_K || g1_64 > MAX_CARD || g2_64 > MAX_CARD || gcl_64 > MAX_CARD ||
+        gcl_64 > (1ULL << 24) / k64) {
         munmap(mapped, fsize);
-        fprintf(stderr, "size mismatch\n");
+        fprintf(stderr, "header dimension exceeds safe bounds\n");
         return 4;
     }
+    uint64_t rem = (uint64_t)fsize - 64ULL;
+    if (q64 > rem / 8ULL) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header q overflow/mismatch\n");
+        return 4;
+    }
+    rem -= q64 * 8ULL;
+    if (n64 > rem / 28ULL) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header n overflow/mismatch\n");
+        return 4;
+    }
+    rem -= n64 * 20ULL;
+    uint64_t stride_x = n64 * 8ULL;
+    if (k64 > rem / stride_x || (rem % stride_x) != 0 || k64 * stride_x != rem) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header k*n overflow/mismatch\n");
+        return 4;
+    }
+    size_t n = (size_t)n64;
+    size_t k = (size_t)k64;
+    size_t q = (size_t)q64;
+    size_t g1 = (size_t)g1_64;
+    size_t g2 = (size_t)g2_64;
+    size_t gcl = (size_t)gcl_64;
+    size_t max_iters = (size_t)max_iters_64;
 
     const double *taus = (const double *)(buf + 64);
     const double *y_in = (const double *)(buf + 64 + q * 8);
