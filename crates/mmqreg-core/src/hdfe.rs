@@ -1,4 +1,4 @@
-//! Multi-way High-Dimensional Fixed Effects (HDFE) singleton dropping, exact DoF, and MAP demeaning.
+//! Multi-way High-Dimensional Fixed Effects (HDFE) singleton dropping, exact DoF, and fast MAP demeaning.
 
 use std::collections::HashMap;
 
@@ -17,8 +17,10 @@ pub struct HdfePlan {
     pub active_indices: Vec<usize>,
     /// Active weights (`1.0` if unweighted, length `n_eff`).
     pub weights_eff: Vec<f64>,
-    /// Dense remapped FE group IDs per FE dimension (`fe_eff[m][i] in 0..g_act[m]`).
-    pub fe_eff: Vec<Vec<usize>>,
+    /// Whether all active weights are identically `1.0` (enables unweighted SIMD-friendly fast path).
+    pub is_unweighted: bool,
+    /// Dense remapped FE group IDs per FE dimension (`fe_eff[m][i] in 0..g_act[m]`, compact `u32`).
+    pub fe_eff: Vec<Vec<u32>>,
     /// Number of active levels per FE dimension.
     pub g_act: Vec<usize>,
     /// Inverse group weight sums per FE dimension (`inv_wsum[m][g]`).
@@ -74,10 +76,10 @@ impl HdfePlan {
         }
 
         let m_dims = fe_cols.len();
-        let mut fe_dense: Vec<Vec<usize>> = Vec::with_capacity(m_dims);
+        let mut fe_dense: Vec<Vec<u32>> = Vec::with_capacity(m_dims);
         let mut fe_max_g: Vec<usize> = Vec::with_capacity(m_dims);
         for col in fe_cols {
-            let (dense, g) = remap_dense(col);
+            let (dense, g) = remap_dense_fast(col);
             fe_dense.push(dense);
             fe_max_g.push(g);
         }
@@ -92,33 +94,33 @@ impl HdfePlan {
         }
 
         if m_dims > 0 {
-            let mut counts: Vec<Vec<usize>> = fe_max_g.iter().map(|&g| vec![0; g]).collect();
+            let mut counts: Vec<Vec<u32>> = fe_max_g.iter().map(|&g| vec![0u32; g]).collect();
             loop {
                 for cnt in counts.iter_mut().take(m_dims) {
                     cnt.fill(0);
                 }
-                for i in 0..n {
-                    if !active[i] {
+                for (i, &is_act) in active.iter().enumerate() {
+                    if !is_act {
                         continue;
                     }
                     for m in 0..m_dims {
-                        counts[m][fe_dense[m][i]] += 1;
+                        counts[m][fe_dense[m][i] as usize] += 1;
                     }
                 }
                 let mut dropped_any = false;
-                for i in 0..n {
-                    if !active[i] {
+                for (i, is_act) in active.iter_mut().enumerate() {
+                    if !*is_act {
                         continue;
                     }
                     let mut is_sing = false;
                     for m in 0..m_dims {
-                        if counts[m][fe_dense[m][i]] <= 1 {
+                        if counts[m][fe_dense[m][i] as usize] <= 1 {
                             is_sing = true;
                             break;
                         }
                     }
                     if is_sing {
-                        active[i] = false;
+                        *is_act = false;
                         dropped_any = true;
                     }
                 }
@@ -137,21 +139,23 @@ impl HdfePlan {
         }
         let n_dropped = n - n_eff;
 
+        let is_unweighted = weights.is_none();
         let weights_eff: Vec<f64> = match weights {
             Some(w) => active_indices.iter().map(|&i| w[i]).collect(),
             None => vec![1.0; n_eff],
         };
 
-        let mut fe_eff: Vec<Vec<usize>> = Vec::with_capacity(m_dims);
+        let mut fe_eff: Vec<Vec<u32>> = Vec::with_capacity(m_dims);
         let mut g_act: Vec<usize> = Vec::with_capacity(m_dims);
         let mut inv_wsum: Vec<Vec<f64>> = Vec::with_capacity(m_dims);
         for m in 0..m_dims {
-            let mut map = vec![usize::MAX; fe_max_g[m]];
-            let mut next_id = 0usize;
+            let mut map = vec![u32::MAX; fe_max_g[m]];
+            let mut next_id = 0u32;
             let mut eff_col = Vec::with_capacity(n_eff);
+            let dense_m = &fe_dense[m];
             for &orig_i in &active_indices {
-                let raw_id = fe_dense[m][orig_i];
-                let mapped = if map[raw_id] == usize::MAX {
+                let raw_id = dense_m[orig_i] as usize;
+                let mapped = if map[raw_id] == u32::MAX {
                     let id = next_id;
                     map[raw_id] = id;
                     next_id += 1;
@@ -161,16 +165,23 @@ impl HdfePlan {
                 };
                 eff_col.push(mapped);
             }
-            let mut wsum = vec![0.0_f64; next_id];
-            for (i, &g) in eff_col.iter().enumerate() {
-                wsum[g] += weights_eff[i];
+            let g_cnt = next_id as usize;
+            let mut wsum = vec![0.0_f64; g_cnt];
+            if is_unweighted {
+                for &g in &eff_col {
+                    wsum[g as usize] += 1.0;
+                }
+            } else {
+                for (i, &g) in eff_col.iter().enumerate() {
+                    wsum[g as usize] += weights_eff[i];
+                }
             }
             let inv: Vec<f64> = wsum
                 .iter()
                 .map(|&s| if s > 0.0 { 1.0 / s } else { 0.0 })
                 .collect();
             fe_eff.push(eff_col);
-            g_act.push(next_id);
+            g_act.push(g_cnt);
             inv_wsum.push(inv);
         }
 
@@ -198,6 +209,7 @@ impl HdfePlan {
             n_dropped,
             active_indices,
             weights_eff,
+            is_unweighted,
             fe_eff,
             g_act,
             inv_wsum,
@@ -207,12 +219,24 @@ impl HdfePlan {
         })
     }
 
-    /// Demean multiple columns (`cols`, each of length `n_eff`) in place via symmetric Halperin MAP.
+    /// Demean multiple columns (`cols`, each of length `n_eff`) in place via symmetric Halperin MAP (single-threaded).
     pub fn demean_columns(
         &self,
         cols: &mut [Vec<f64>],
         tol: f64,
         max_iters: usize,
+    ) -> Result<usize> {
+        self.demean_columns_threaded(cols, tol, max_iters, 1)
+    }
+
+    /// Demean multiple columns (`cols`, each of length `n_eff`) in place via symmetric Halperin MAP,
+    /// parallelizing across columns with `std::thread::scope` when `threads > 1`.
+    pub fn demean_columns_threaded(
+        &self,
+        cols: &mut [Vec<f64>],
+        tol: f64,
+        max_iters: usize,
+        threads: usize,
     ) -> Result<usize> {
         if self.fe_eff.is_empty() || cols.is_empty() {
             return Ok(0);
@@ -226,61 +250,70 @@ impl HdfePlan {
                 )));
             }
         }
+
         let m_dims = self.fe_eff.len();
+        let max_g = *self.g_act.iter().max().unwrap_or(&0);
+
+        // Multi-threaded independent per-column MAP when threads > 1 and workload is large enough
+        let eff_threads = threads.min(cols.len());
+        if eff_threads > 1 && self.n_eff >= 8192 {
+            let chunk = cols.len().div_ceil(eff_threads);
+            let max_it: usize = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(eff_threads);
+                for slice in cols.chunks_mut(chunk) {
+                    handles.push(scope.spawn(move || {
+                        let mut gsum = vec![0.0_f64; max_g];
+                        let mut local_max_it = 0usize;
+                        for col in slice.iter_mut() {
+                            let it =
+                                self.demean_single_col_in_place(col, tol, max_iters, &mut gsum);
+                            if it > local_max_it {
+                                local_max_it = it;
+                            }
+                        }
+                        local_max_it
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .filter_map(|h| h.join().ok())
+                    .max()
+                    .unwrap_or(0)
+            });
+            return Ok(max_it);
+        }
+
         if m_dims == 1 {
             let fe = &self.fe_eff[0];
             let inv = &self.inv_wsum[0];
             let g_cnt = self.g_act[0];
             let mut gsum = vec![0.0_f64; g_cnt];
             for col in cols.iter_mut() {
-                gsum.fill(0.0);
-                for i in 0..self.n_eff {
-                    gsum[fe[i]] += self.weights_eff[i] * col[i];
-                }
-                for g in 0..g_cnt {
-                    gsum[g] *= inv[g];
-                }
-                for i in 0..self.n_eff {
-                    col[i] -= gsum[fe[i]];
+                if self.is_unweighted {
+                    let _ = project_single_fe_unweighted(col, fe, inv, g_cnt, &mut gsum);
+                } else {
+                    let _ = project_single_fe_weighted(
+                        col,
+                        fe,
+                        &self.weights_eff,
+                        inv,
+                        g_cnt,
+                        &mut gsum,
+                    );
                 }
             }
             return Ok(1);
         }
 
-        let max_g = *self.g_act.iter().max().unwrap_or(&0);
         let mut gsum = vec![0.0_f64; max_g];
-        let mut max_delta;
         let mut iters = 0;
-
         for iter in 1..=max_iters {
             iters = iter;
-            max_delta = 0.0_f64;
+            let mut max_delta = 0.0_f64;
             for col in cols.iter_mut() {
-                for m in 0..m_dims {
-                    let delta = project_single_fe(
-                        col,
-                        &self.fe_eff[m],
-                        &self.weights_eff,
-                        &self.inv_wsum[m],
-                        self.g_act[m],
-                        &mut gsum,
-                    );
-                    if delta > max_delta {
-                        max_delta = delta;
-                    }
-                }
-                for m in (0..(m_dims - 1)).rev() {
-                    let delta = project_single_fe(
-                        col,
-                        &self.fe_eff[m],
-                        &self.weights_eff,
-                        &self.inv_wsum[m],
-                        self.g_act[m],
-                        &mut gsum,
-                    );
-                    if delta > max_delta {
-                        max_delta = delta;
-                    }
+                let d = self.sweep_symmetric_col(col, &mut gsum);
+                if d > max_delta {
+                    max_delta = d;
                 }
             }
             if max_delta <= tol {
@@ -289,47 +322,201 @@ impl HdfePlan {
         }
         Ok(iters)
     }
+
+    fn demean_single_col_in_place(
+        &self,
+        col: &mut [f64],
+        tol: f64,
+        max_iters: usize,
+        gsum: &mut [f64],
+    ) -> usize {
+        if self.fe_eff.len() == 1 {
+            if self.is_unweighted {
+                let _ = project_single_fe_unweighted(
+                    col,
+                    &self.fe_eff[0],
+                    &self.inv_wsum[0],
+                    self.g_act[0],
+                    gsum,
+                );
+            } else {
+                let _ = project_single_fe_weighted(
+                    col,
+                    &self.fe_eff[0],
+                    &self.weights_eff,
+                    &self.inv_wsum[0],
+                    self.g_act[0],
+                    gsum,
+                );
+            }
+            return 1;
+        }
+        let mut iters = 0;
+        for iter in 1..=max_iters {
+            iters = iter;
+            let d = self.sweep_symmetric_col(col, gsum);
+            if d <= tol {
+                break;
+            }
+        }
+        iters
+    }
+
+    #[inline]
+    fn sweep_symmetric_col(&self, col: &mut [f64], gsum: &mut [f64]) -> f64 {
+        let m_dims = self.fe_eff.len();
+        let mut max_delta = 0.0_f64;
+        if self.is_unweighted {
+            for m in 0..m_dims {
+                let d = project_single_fe_unweighted(
+                    col,
+                    &self.fe_eff[m],
+                    &self.inv_wsum[m],
+                    self.g_act[m],
+                    gsum,
+                );
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+            for m in (0..(m_dims - 1)).rev() {
+                let d = project_single_fe_unweighted(
+                    col,
+                    &self.fe_eff[m],
+                    &self.inv_wsum[m],
+                    self.g_act[m],
+                    gsum,
+                );
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+        } else {
+            for m in 0..m_dims {
+                let d = project_single_fe_weighted(
+                    col,
+                    &self.fe_eff[m],
+                    &self.weights_eff,
+                    &self.inv_wsum[m],
+                    self.g_act[m],
+                    gsum,
+                );
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+            for m in (0..(m_dims - 1)).rev() {
+                let d = project_single_fe_weighted(
+                    col,
+                    &self.fe_eff[m],
+                    &self.weights_eff,
+                    &self.inv_wsum[m],
+                    self.g_act[m],
+                    gsum,
+                );
+                if d > max_delta {
+                    max_delta = d;
+                }
+            }
+        }
+        max_delta
+    }
 }
 
-fn project_single_fe(
+#[inline]
+fn project_single_fe_unweighted(
     col: &mut [f64],
-    fe: &[usize],
+    fe: &[u32],
+    inv_wsum: &[f64],
+    g_cnt: usize,
+    gsum: &mut [f64],
+) -> f64 {
+    let gs = &mut gsum[..g_cnt];
+    gs.fill(0.0);
+    for (&v, &g) in col.iter().zip(fe.iter()) {
+        gs[g as usize] += v;
+    }
+    let mut max_abs = 0.0_f64;
+    for (m, &inv) in gs.iter_mut().zip(inv_wsum.iter()) {
+        let val = *m * inv;
+        *m = val;
+        let a = val.abs();
+        if a > max_abs {
+            max_abs = a;
+        }
+    }
+    for (v, &g) in col.iter_mut().zip(fe.iter()) {
+        *v -= gs[g as usize];
+    }
+    max_abs
+}
+
+#[inline]
+fn project_single_fe_weighted(
+    col: &mut [f64],
+    fe: &[u32],
     weights: &[f64],
     inv_wsum: &[f64],
     g_cnt: usize,
     gsum: &mut [f64],
 ) -> f64 {
-    gsum[..g_cnt].fill(0.0);
-    for i in 0..col.len() {
-        gsum[fe[i]] += weights[i] * col[i];
-    }
-    for g in 0..g_cnt {
-        gsum[g] *= inv_wsum[g];
+    let gs = &mut gsum[..g_cnt];
+    gs.fill(0.0);
+    for ((&v, &w), &g) in col.iter().zip(weights.iter()).zip(fe.iter()) {
+        gs[g as usize] += w * v;
     }
     let mut max_abs = 0.0_f64;
-    for i in 0..col.len() {
-        let mean_g = gsum[fe[i]];
-        let a = mean_g.abs();
+    for (m, &inv) in gs.iter_mut().zip(inv_wsum.iter()) {
+        let val = *m * inv;
+        *m = val;
+        let a = val.abs();
         if a > max_abs {
             max_abs = a;
         }
-        col[i] -= mean_g;
+    }
+    for (v, &g) in col.iter_mut().zip(fe.iter()) {
+        *v -= gs[g as usize];
     }
     max_abs
 }
 
-fn remap_dense(raw: &[u32]) -> (Vec<usize>, usize) {
-    let mut map: HashMap<u32, usize> = HashMap::new();
-    let mut out = Vec::with_capacity(raw.len());
+pub(crate) fn remap_dense_fast(raw: &[u32]) -> (Vec<u32>, usize) {
+    let n = raw.len();
+    if n == 0 {
+        return (Vec::new(), 0);
+    }
+    let max_val = raw.iter().copied().max().unwrap_or(0) as usize;
+    let direct_cap = (4 * n).clamp(4096, 1 << 22);
+    if max_val < direct_cap {
+        let mut map = vec![u32::MAX; max_val + 1];
+        let mut out = Vec::with_capacity(n);
+        let mut next = 0u32;
+        for &v in raw {
+            let idx = v as usize;
+            let mapped = if map[idx] == u32::MAX {
+                let id = next;
+                map[idx] = id;
+                next += 1;
+                id
+            } else {
+                map[idx]
+            };
+            out.push(mapped);
+        }
+        return (out, next as usize);
+    }
+
+    let mut map: HashMap<u32, u32> = HashMap::new();
+    let mut out = Vec::with_capacity(n);
     for &v in raw {
-        let next = map.len();
+        let next = map.len() as u32;
         let id = *map.entry(v).or_insert(next);
         out.push(id);
     }
     (out, map.len())
 }
 
-fn compute_df_a(fe_eff: &[Vec<usize>], g_act: &[usize]) -> (usize, usize) {
+fn compute_df_a(fe_eff: &[Vec<u32>], g_act: &[usize]) -> (usize, usize) {
     match fe_eff.len() {
         0 => (0, 0),
         1 => (g_act[0], g_act[0]),
@@ -350,9 +537,9 @@ fn compute_df_a(fe_eff: &[Vec<usize>], g_act: &[usize]) -> (usize, usize) {
 
             let fe0 = &fe_eff[0];
             let fe1 = &fe_eff[1];
-            for i in 0..fe0.len() {
-                let u = fe0[i];
-                let v = g0 + fe1[i];
+            for (&f0, &f1) in fe0.iter().zip(fe1.iter()) {
+                let u = f0 as usize;
+                let v = g0 + (f1 as usize);
                 let ru = find(&mut parent, u);
                 let rv = find(&mut parent, v);
                 if ru != rv {
@@ -370,7 +557,7 @@ fn compute_df_a(fe_eff: &[Vec<usize>], g_act: &[usize]) -> (usize, usize) {
 }
 
 fn is_fe_nested_in_clusters(
-    fe_col_eff: &[usize],
+    fe_col_eff: &[u32],
     g_fe: usize,
     active_indices: &[usize],
     cluster_cols: &[&[u32]],
@@ -378,8 +565,8 @@ fn is_fe_nested_in_clusters(
     for cl_col in cluster_cols {
         let mut seen = vec![u64::MAX; g_fe];
         let mut nested = true;
-        for (i, &orig_i) in active_indices.iter().enumerate() {
-            let fg = fe_col_eff[i];
+        for (&fg_u32, &orig_i) in fe_col_eff.iter().zip(active_indices.iter()) {
+            let fg = fg_u32 as usize;
             let cid = cl_col[orig_i] as u64;
             if seen[fg] == u64::MAX {
                 seen[fg] = cid;

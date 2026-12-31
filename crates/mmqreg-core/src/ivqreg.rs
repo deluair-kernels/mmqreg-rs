@@ -7,8 +7,9 @@ use std::collections::HashMap;
 
 use crate::error::{MmqregError, Result};
 use crate::linalg::{
-    chi2_sf, identify_full_rank_cols, invert_matrix, mat_mul, mat_vec_mul, norm_cdf, norm_pdf,
-    norm_ppf, qr_primal_dual, sandwich, silverman_bandwidth, solve_linear, two_sided_normal_p,
+    chi2_sf, invert_matrix, mat_mul, mat_vec_mul, norm_cdf, norm_pdf, norm_ppf,
+    pivoted_qr_full_rank, qr_primal_dual, sandwich, silverman_bandwidth, solve_linear,
+    two_sided_normal_p,
 };
 
 /// Estimation method for `ivqreg2`.
@@ -87,8 +88,10 @@ pub struct IvqregResult {
     pub se_beta: Vec<f64>,
     /// Full `(p_d + p_x) x (p_d + p_x)` covariance matrix.
     pub vcov: Vec<f64>,
-    /// First-stage F-statistic per endogenous treatment (weak-IV diagnostic).
+    /// First-stage F-statistic per endogenous treatment (classical homoskedastic weak-IV diagnostic).
     pub first_stage_f: Vec<f64>,
+    /// Heteroskedastic / cluster-robust first-stage Wald F-statistic (Montiel Olea-Pflueger effective F when `p_d = 1`).
+    pub first_stage_f_robust: Vec<f64>,
     /// Hansen J overidentification statistic (when `p_z > p_d`).
     pub hansen_j: f64,
     /// Hansen J p-value.
@@ -97,6 +100,43 @@ pub struct IvqregResult {
     pub bandwidth: f64,
     /// Weak-IV-robust dual confidence set and `H0: alpha = 0` test.
     pub dual: DualInferenceResult,
+}
+
+/// Fit `ivqreg2` across multiple quantiles `taus`, sharing first-stage 2SLS and orthogonalization.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_ivqreg2_multi(
+    y: &[f64],
+    d_cols: &[Vec<f64>],
+    x_cols: &[Vec<f64>],
+    z_cols: &[Vec<f64>],
+    cluster: Option<&[u32]>,
+    taus: &[f64],
+    method: IvqregMethod,
+    add_intercept: bool,
+    dual_grid_pts: usize,
+    confidence_level: f64,
+) -> Result<Vec<IvqregResult>> {
+    if taus.is_empty() {
+        return Err(MmqregError::InvalidParameter(
+            "must provide at least one quantile tau".into(),
+        ));
+    }
+    let mut results = Vec::with_capacity(taus.len());
+    for &tau in taus {
+        results.push(fit_ivqreg2(
+            y,
+            d_cols,
+            x_cols,
+            z_cols,
+            cluster,
+            tau,
+            method,
+            add_intercept,
+            dual_grid_pts,
+            confidence_level,
+        )?);
+    }
+    Ok(results)
 }
 
 /// Fit `ivqreg2` via Inverse Quantile Regression or Kaplan-Sun Smoothed GMM,
@@ -153,20 +193,19 @@ pub fn fit_ivqreg2(
     let p_x = x_design.len();
     let p_z = z_cols.len();
 
-    // Verify full rank of exogenous + instruments [X, Z]
+    // Verify full rank of exogenous + instruments [X, Z] via column-pivoted Householder QR
     let mut xz_cols = x_design.clone();
     xz_cols.extend(z_cols.iter().cloned());
-    let xz_gram = gram_matrix(&xz_cols, n);
-    let keep_xz = identify_full_rank_cols(&xz_gram, p_x + p_z, 1e-11);
+    let (keep_xz, _) = pivoted_qr_full_rank(&xz_cols, None, 1e-11);
     if keep_xz.len() < p_x + p_d {
         return Err(MmqregError::NumericalFailure(
             "collinear instruments or covariates in [X, Z]".into(),
         ));
     }
 
-    // First stage: OLS of each D_j on [X, Z], compute fitted D_hat and first-stage partial F-stat
-    let (d_hat, first_stage_f, alpha_2sls, beta_2sls, se_2sls) =
-        compute_2sls_baseline(y, d_cols, &x_design, z_cols, n)?;
+    // First stage: OLS of each D_j on [X, Z], compute fitted D_hat, classical F, and robust/effective F
+    let (d_hat, first_stage_f, first_stage_f_robust, alpha_2sls, beta_2sls, se_2sls) =
+        compute_2sls_baseline(y, d_cols, &x_design, z_cols, cluster, n)?;
 
     // Orthogonalize Z and d_hat wrt X for IQR & dual inference
     let z_orth = orthogonalize_cols(z_cols, &x_design, n)?;
@@ -245,6 +284,7 @@ pub fn fit_ivqreg2(
         se_beta,
         vcov,
         first_stage_f,
+        first_stage_f_robust,
         hansen_j,
         hansen_j_p,
         bandwidth,
@@ -299,8 +339,16 @@ fn compute_2sls_baseline(
     d_cols: &[Vec<f64>],
     x_cols: &[Vec<f64>],
     z_cols: &[Vec<f64>],
+    cluster: Option<&[u32]>,
     n: usize,
-) -> Result<(Vec<Vec<f64>>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+) -> Result<(
+    Vec<Vec<f64>>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+    Vec<f64>,
+)> {
     let p_d = d_cols.len();
     let p_x = x_cols.len();
     let p_z = z_cols.len();
@@ -319,6 +367,7 @@ fn compute_2sls_baseline(
 
     let mut d_hat = Vec::with_capacity(p_d);
     let mut fs_f = Vec::with_capacity(p_d);
+    let mut fs_f_robust = Vec::with_capacity(p_d);
     for dj in d_cols {
         let mut wtd = vec![0.0_f64; p_w];
         for a in 0..p_w {
@@ -326,6 +375,7 @@ fn compute_2sls_baseline(
         }
         let pi = mat_vec_mul(&wtw_inv, &wtd, p_w, p_w);
         let mut fitted = vec![0.0_f64; n];
+        let mut resid_fs = vec![0.0_f64; n];
         let mut rss_full = 0.0;
         for i in 0..n {
             let mut f = 0.0;
@@ -334,6 +384,7 @@ fn compute_2sls_baseline(
             }
             fitted[i] = f;
             let u = dj[i] - f;
+            resid_fs[i] = u;
             rss_full += u * u;
         }
         let rss_red = if let Some(ref xinv) = xtx_inv {
@@ -359,6 +410,37 @@ fn compute_2sls_baseline(
         let f_stat =
             ((rss_red - rss_full).max(0.0) / (p_z as f64)) / (rss_full / df_denom).max(1e-18);
         fs_f.push(f_stat);
+
+        // Heteroskedastic / cluster-robust Wald first-stage F for excluded instruments Z
+        let mut scores_fs = vec![0.0_f64; n * p_w];
+        for i in 0..n {
+            let ui = resid_fs[i];
+            for a in 0..p_w {
+                scores_fs[i * p_w + a] = w_all[a][i] * ui;
+            }
+        }
+        let s_fs = aggregate_score_cov(&scores_fs, p_w, n, cluster)?;
+        let v_pi_full: Vec<f64> = sandwich(&wtw_inv, &s_fs, p_w)
+            .into_iter()
+            .map(|v| v * (n as f64))
+            .collect();
+        // Extract p_z x p_z subblock for excluded instruments pi[p_x..p_w]
+        let mut v_z = vec![0.0_f64; p_z * p_z];
+        let pi_z = &pi[p_x..p_w];
+        let hc1_fac = (n as f64) / df_denom;
+        for a in 0..p_z {
+            for b in 0..p_z {
+                v_z[a * p_z + b] = v_pi_full[(p_x + a) * p_w + (p_x + b)] * hc1_fac;
+            }
+        }
+        let f_rob = if let Ok(v_z_inv) = invert_matrix(&v_z, p_z) {
+            let tmp = mat_vec_mul(&v_z_inv, pi_z, p_z, p_z);
+            let wald: f64 = pi_z.iter().zip(tmp).map(|(&a, b)| a * b).sum();
+            (wald / (p_z as f64)).max(0.0)
+        } else {
+            f_stat
+        };
+        fs_f_robust.push(f_rob);
         d_hat.push(fitted);
     }
 
@@ -398,6 +480,7 @@ fn compute_2sls_baseline(
     Ok((
         d_hat,
         fs_f,
+        fs_f_robust,
         theta[..p_d].to_vec(),
         theta[p_d..].to_vec(),
         se_d,
@@ -458,13 +541,54 @@ fn fit_iqr_profile(
     let mut best_alpha = alpha_2sls.to_vec();
     let mut best_val = f64::INFINITY;
 
+    let n_threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .max(1);
+
     if p_d == 1 {
         let m = 81usize;
-        let mut cand_vals = Vec::with_capacity(m);
-        for g in 0..m {
-            let a0 = lo[0] + (hi[0] - lo[0]) * ((g as f64) / ((m - 1) as f64));
-            let (obj, _, _) = eval_profile(&[a0])?;
-            cand_vals.push((obj, a0));
+        let grid_vals: Vec<f64> = (0..m)
+            .map(|g| lo[0] + (hi[0] - lo[0]) * ((g as f64) / ((m - 1) as f64)))
+            .collect();
+        let eval_ref = &eval_profile;
+        let mut cand_vals: Vec<(f64, f64)> = if n_threads > 1 {
+            let chunk = m.div_ceil(n_threads);
+            let parts: Vec<Result<Vec<(f64, f64)>>> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for slice in grid_vals.chunks(chunk) {
+                    handles.push(scope.spawn(move || {
+                        let mut loc = Vec::with_capacity(slice.len());
+                        for &a0 in slice {
+                            let (obj, _, _) = eval_ref(&[a0])?;
+                            loc.push((obj, a0));
+                        }
+                        Ok(loc)
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            MmqregError::NumericalFailure("IQR worker thread panicked".into())
+                        })?
+                    })
+                    .collect()
+            });
+            let mut merged = Vec::with_capacity(m);
+            for p in parts {
+                merged.extend(p?);
+            }
+            merged
+        } else {
+            let mut v = Vec::with_capacity(m);
+            for &a0 in &grid_vals {
+                let (obj, _, _) = eval_profile(&[a0])?;
+                v.push((obj, a0));
+            }
+            v
+        };
+        for &(obj, a0) in &cand_vals {
             if obj < best_val {
                 best_val = obj;
                 best_alpha[0] = a0;
@@ -483,18 +607,57 @@ fn fit_iqr_profile(
         }
     } else if p_d == 2 {
         let m = 19usize;
-        let mut top: Vec<(f64, [f64; 2])> = Vec::with_capacity(m * m);
+        let mut pairs = Vec::with_capacity(m * m);
         for g0 in 0..m {
             let a0 = lo[0] + (hi[0] - lo[0]) * ((g0 as f64) / ((m - 1) as f64));
             for g1 in 0..m {
                 let a1 = lo[1] + (hi[1] - lo[1]) * ((g1 as f64) / ((m - 1) as f64));
-                let (obj, _, _) = eval_profile(&[a0, a1])?;
-                top.push((obj, [a0, a1]));
-                if obj < best_val {
-                    best_val = obj;
-                    best_alpha[0] = a0;
-                    best_alpha[1] = a1;
+                pairs.push([a0, a1]);
+            }
+        }
+        let eval_ref = &eval_profile;
+        let mut top: Vec<(f64, [f64; 2])> = if n_threads > 1 {
+            let chunk = pairs.len().div_ceil(n_threads);
+            type Grid2dPart = Result<Vec<(f64, [f64; 2])>>;
+            let parts: Vec<Grid2dPart> = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for slice in pairs.chunks(chunk) {
+                    handles.push(scope.spawn(move || {
+                        let mut loc = Vec::with_capacity(slice.len());
+                        for &pt in slice {
+                            let (obj, _, _) = eval_ref(&pt)?;
+                            loc.push((obj, pt));
+                        }
+                        Ok(loc)
+                    }));
                 }
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().map_err(|_| {
+                            MmqregError::NumericalFailure("IQR 2D worker thread panicked".into())
+                        })?
+                    })
+                    .collect()
+            });
+            let mut merged = Vec::with_capacity(m * m);
+            for p in parts {
+                merged.extend(p?);
+            }
+            merged
+        } else {
+            let mut v = Vec::with_capacity(m * m);
+            for &pt in &pairs {
+                let (obj, _, _) = eval_profile(&pt)?;
+                v.push((obj, pt));
+            }
+            v
+        };
+        for &(obj, pt) in &top {
+            if obj < best_val {
+                best_val = obj;
+                best_alpha[0] = pt[0];
+                best_alpha[1] = pt[1];
             }
         }
         top.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -1037,43 +1200,95 @@ fn compute_dual_inference(
     let mut ci_high = Vec::with_capacity(p_d);
     let mut is_bounded = Vec::with_capacity(p_d);
 
+    let n_threads = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(1)
+        .max(1);
+    let eval_ref = &eval_dual_stat;
+
     for j in 0..p_d {
         let se_ref = se_alpha[j].max(se_2sls[j]).max(0.25);
-        let half = (6.0 * se_ref)
-            .max(3.0 * alpha_hat[j].abs())
-            .max(3.0 * alpha_2sls[j].abs())
-            .max(3.0);
-        let g_lo = alpha_hat[j] - half;
-        let g_hi = alpha_hat[j] + half;
+        // Start with tight SE-scaled window around alpha_hat for high resolution; expand if unbounded (weak IV)
+        let mut half = (6.0 * se_ref).max(1.5);
+        let mut ci_l = alpha_hat[j];
+        let mut ci_h = alpha_hat[j];
+        let mut bounded = false;
 
-        let mut accepted = Vec::new();
-        let mut cand = alpha_hat.to_vec();
-        let mut first_in = false;
-        let mut last_in = false;
-        for g in 0..grid_pts {
-            let val = g_lo + (g_hi - g_lo) * ((g as f64) / ((grid_pts - 1) as f64));
-            cand[j] = val;
-            let st = eval_dual_stat(&cand)?;
-            let inside = st <= crit;
-            if g == 0 {
-                first_in = inside;
+        for expand in 0..2 {
+            let g_lo = alpha_hat[j] - half;
+            let g_hi = alpha_hat[j] + half;
+            let grid_vals: Vec<f64> = (0..grid_pts)
+                .map(|g| g_lo + (g_hi - g_lo) * ((g as f64) / ((grid_pts - 1) as f64)))
+                .collect();
+
+            let stats: Vec<f64> = if n_threads > 1 && grid_pts >= 16 {
+                let chunk = grid_pts.div_ceil(n_threads);
+                let parts: Vec<Result<Vec<f64>>> = std::thread::scope(|scope| {
+                    let mut handles = Vec::new();
+                    for slice in grid_vals.chunks(chunk) {
+                        handles.push(scope.spawn(move || {
+                            let mut cand = alpha_hat.to_vec();
+                            let mut loc = Vec::with_capacity(slice.len());
+                            for &val in slice {
+                                cand[j] = val;
+                                loc.push(eval_ref(&cand)?);
+                            }
+                            Ok(loc)
+                        }));
+                    }
+                    handles
+                        .into_iter()
+                        .map(|h| {
+                            h.join().map_err(|_| {
+                                MmqregError::NumericalFailure(
+                                    "dual inference worker panicked".into(),
+                                )
+                            })?
+                        })
+                        .collect()
+                });
+                let mut merged = Vec::with_capacity(grid_pts);
+                for p in parts {
+                    merged.extend(p?);
+                }
+                merged
+            } else {
+                let mut cand = alpha_hat.to_vec();
+                let mut out = Vec::with_capacity(grid_pts);
+                for &val in &grid_vals {
+                    cand[j] = val;
+                    out.push(eval_dual_stat(&cand)?);
+                }
+                out
+            };
+
+            let mut accepted = Vec::new();
+            let first_in = stats.first().is_some_and(|&s| s <= crit);
+            let last_in = stats.last().is_some_and(|&s| s <= crit);
+            for (&val, &st) in grid_vals.iter().zip(stats.iter()) {
+                if st <= crit {
+                    accepted.push(val);
+                }
             }
-            if g == grid_pts - 1 {
-                last_in = inside;
+            if accepted.is_empty() {
+                ci_l = alpha_hat[j];
+                ci_h = alpha_hat[j];
+                bounded = false;
+                break;
             }
-            if inside {
-                accepted.push(val);
+            ci_l = accepted[0];
+            ci_h = accepted[accepted.len() - 1];
+            bounded = !first_in && !last_in;
+            if bounded || expand == 1 {
+                break;
             }
+            half = (half * 4.0)
+                .max(3.0 * alpha_hat[j].abs())
+                .max(3.0 * alpha_2sls[j].abs());
         }
-        if accepted.is_empty() {
-            ci_low.push(alpha_hat[j]);
-            ci_high.push(alpha_hat[j]);
-            is_bounded.push(false);
-        } else {
-            ci_low.push(accepted[0]);
-            ci_high.push(accepted[accepted.len() - 1]);
-            is_bounded.push(!first_in && !last_in);
-        }
+        ci_low.push(ci_l);
+        ci_high.push(ci_h);
+        is_bounded.push(bounded);
     }
 
     Ok(DualInferenceResult {

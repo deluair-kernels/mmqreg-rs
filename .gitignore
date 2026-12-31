@@ -8,3 +8,12 @@ __pycache__/
 .ruff_cache/
 *.bin
 !data/*.bin
+.status
+.prompt.txt
+.runner.sh
+.run.log
+.events.jsonl
+.last.md
+*.DONE
+*.log
+*.dta

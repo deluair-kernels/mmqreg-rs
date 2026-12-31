@@ -5,7 +5,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "[Gate 1/6] Zero hosted CI check"
+echo "[Gate 1/6] Zero hosted CI & tracked runner-junk check"
 if [[ -d ".github/workflows" ]]; then
     echo "ERROR: .github/workflows must not exist (CI is strictly local)." >&2
     exit 1
@@ -14,6 +14,12 @@ if [[ -x "$HOME/dotfiles/bin/gh-actions-cost-guard" ]]; then
     "$HOME/dotfiles/bin/gh-actions-cost-guard" .
 else
     echo "BILLABLE: none"
+fi
+JUNK="$(git ls-files | grep -E '(^\.(status|prompt\.txt|runner\.sh|run\.log|events\.jsonl|last\.md)$|\.DONE$|\.dta$|\.log$)' || true)"
+if [[ -n "$JUNK" ]]; then
+    echo "ERROR: Runner/temp junk is tracked in git:" >&2
+    echo "$JUNK" >&2
+    exit 1
 fi
 
 echo "[Gate 2/6] Zero-leakage scan"
@@ -33,7 +39,8 @@ u3 = "dulalm" + "[45]"
 u4 = "mac" + "mini"
 u5 = "agent" + "box[23]?"
 private_user_re = re.compile(r"\b(" + "|".join((u1, u2, u3, u4, u5)) + r")\b", re.IGNORECASE)
-text_suffixes = {".py", ".c", ".h", ".rs", ".sh", ".md", ".json", ".toml", ".txt", ".csv"}
+text_suffixes = {".py", ".c", ".h", ".rs", ".sh", ".md", ".json", ".toml", ".txt", ".csv", ".do"}
+ignored_names = {".prompt.txt", ".run.log", ".runner.sh", ".status", ".events.jsonl", ".last.md"}
 
 leaks = []
 for p in root.rglob("*"):
@@ -41,6 +48,8 @@ for p in root.rglob("*"):
         continue
     rel = p.relative_to(root)
     if any(part in {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"} for part in rel.parts):
+        continue
+    if p.name in ignored_names or p.name.endswith(".DONE") or p.suffix.lower() == ".log":
         continue
     if p.suffix.lower() not in text_suffixes:
         continue
@@ -56,10 +65,11 @@ if leaks:
 print("Zero-leakage scan clean.")
 EOF
 
-echo "[Gate 3/6] Rust fmt, clippy, release tests, and std-only purity check"
+echo "[Gate 3/6] Rust fmt, clippy, release tests, and release build"
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release
+cargo build --release
 
 echo "[Gate 4/6] Silicon ARM64+NEON emission, reproducibility, C -O3 baseline, and dataset manifest"
 mkdir -p build
@@ -75,11 +85,11 @@ rm -f "$TMP_ARM"
 clang -O3 -mcpu=native -Wall -Wextra -Werror baselines/c/mmqreg.c -lm -o build/c_mmqreg
 uv run --with numpy python3 data/generate_data.py --check
 
-echo "[Gate 5/6] Python lint (ruff) and pytest (binary hygiene + Class A parity)"
+echo "[Gate 5/6] Python lint (ruff) and pytest (binary hygiene + Class A & real-data parity)"
 uvx ruff check silicon/ baselines/ tests/ benchmarks/ data/
 PYTHONPATH=. uv run --with pytest,numpy pytest -q tests/
 
-echo "[Gate 6/6] Live benchmark & parity receipt verification (idempotent --check)"
+echo "[Gate 6/6] Live multi-engine benchmark & parity receipt verification (idempotent --check)"
 uv run --with numpy python3 benchmarks/run_benchmarks.py --check
 python3 - <<'EOF'
 import json
@@ -97,7 +107,11 @@ max_abs = res["parity"]["max_abs_diff"]
 if not (math.isfinite(max_abs) and max_abs <= 1e-10):
     print(f"ERROR: parity max_abs_diff={max_abs} > 1e-10", file=sys.stderr)
     sys.exit(1)
-print(f"Verified benchmarks/results.json (max_abs_diff={max_abs:.3e}).")
+nls_stata = res["parity"].get("nlswork_vs_stata_max_abs_diff")
+if nls_stata is not None and nls_stata > 1e-10:
+    print(f"ERROR: nlswork vs Stata parity {nls_stata} > 1e-10", file=sys.stderr)
+    sys.exit(1)
+print(f"Verified benchmarks/results.json (max_abs_diff={max_abs:.3e}, nlswork_vs_stata={nls_stata:.3e}).")
 EOF
 
 echo "ALL 6 GATES PASSED."

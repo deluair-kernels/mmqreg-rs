@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use crate::error::{MmqregError, Result};
-use crate::mmqreg::fit_mmqreg_with_crv1;
+use crate::mmqreg::fit_mmqreg_bench_fast;
 
 const MAGIC: &[u8; 8] = b"MMQREG01";
 
@@ -232,31 +232,22 @@ pub fn parse_mmqreg_binary(raw: &[u8]) -> Result<MmqregBinaryFixture> {
     })
 }
 
-/// Run the exact Class-A multi-quantile 2-way HDFE `mmqreg` workload on an `MMQREG01` fixture.
+/// Run the exact Class-A multi-quantile 2-way HDFE `mmqreg` workload on an `MMQREG01` fixture (single-threaded).
 pub fn run_bench_bin(fix: &MmqregBinaryFixture) -> Result<BenchBinResult> {
-    let fe_cols = vec![fix.fe1.clone(), fix.fe2.clone()];
-    let cl_cols = vec![fix.cl.clone()];
-    let (res, se_crv1) = fit_mmqreg_with_crv1(&fix.y, &fix.x_cols, &fe_cols, &cl_cols, &fix.taus)?;
-    if res.k_kept != fix.k {
-        return Err(MmqregError::NumericalFailure(
-            "singular regressor matrix in MMQREG01 fixture".into(),
-        ));
-    }
+    run_bench_bin_threaded(fix, 1)
+}
 
-    Ok(BenchBinResult {
-        n_eff: res.n_eff,
-        n_dropped: res.n_dropped,
-        df_a: res.df_a,
-        df_a_non_nested: res.df_a_non_nested,
-        map_iters_loc: res.map_iters_loc,
-        map_iters_scale: res.map_iters_scale,
-        bandwidth: res.bandwidths[0],
-        beta_loc: res.beta_loc,
-        gamma_scale: res.gamma_scale,
-        q_tau: res.q_tau,
-        densities: res.density,
-        beta_q: res.beta_q,
-        se_hc1: res.se_q,
-        se_crv1,
-    })
+/// Run the exact Class-A multi-quantile 2-way HDFE `mmqreg` workload on an `MMQREG01` fixture
+/// with configurable thread count (`1` for deterministic single-thread, `0` for auto).
+pub fn run_bench_bin_threaded(fix: &MmqregBinaryFixture, threads: usize) -> Result<BenchBinResult> {
+    fit_mmqreg_bench_fast(
+        &fix.y,
+        &fix.x_cols,
+        &fix.fe1,
+        &fix.fe2,
+        &fix.cl,
+        &fix.taus,
+        fix.max_iters,
+        threads,
+    )
 }

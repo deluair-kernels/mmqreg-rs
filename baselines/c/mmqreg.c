@@ -6,6 +6,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #define MAGIC_STR "MMQREG01"
@@ -146,118 +147,18 @@ static double type7_quantile(const double *sorted, size_t n, double tau) {
     return sorted[lo] + frac * (sorted[hi] - sorted[lo]);
 }
 
-int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <fixture.bin>\n", argv[0]);
-        return 1;
-    }
-    int fd = open(argv[1], O_RDONLY);
-    if (fd < 0) {
-        perror("open");
-        return 2;
-    }
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size < 64) {
-        close(fd);
-        fprintf(stderr, "invalid or too small file\n");
-        return 2;
-    }
-    size_t fsize = (size_t)st.st_size;
-    void *mapped = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapped == MAP_FAILED) {
-        perror("mmap");
-        return 3;
-    }
-    const uint8_t *buf = (const uint8_t *)mapped;
-    if (memcmp(buf, MAGIC_STR, 8) != 0) {
-        munmap(mapped, fsize);
-        fprintf(stderr, "invalid magic\n");
-        return 4;
-    }
-    uint64_t hdr[7];
-    memcpy(hdr, buf + 8, 56);
-    uint64_t n64 = hdr[0];
-    uint64_t k64 = hdr[1];
-    uint64_t q64 = hdr[2];
-    uint64_t g1_64 = hdr[3];
-    uint64_t g2_64 = hdr[4];
-    uint64_t gcl_64 = hdr[5];
-    uint64_t max_iters_64 = hdr[6];
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
+}
 
-    const uint64_t MAX_CARD = (1ULL << 23);
-    const uint64_t MAX_K = 4096ULL;
-    if (n64 < 3 || k64 == 0 || q64 == 0 || g1_64 == 0 || g2_64 == 0 || gcl_64 == 0 || max_iters_64 == 0) {
-        munmap(mapped, fsize);
-        return 4;
-    }
-    if (k64 > MAX_K || g1_64 > MAX_CARD || g2_64 > MAX_CARD || gcl_64 > MAX_CARD ||
-        gcl_64 > (1ULL << 24) / k64) {
-        munmap(mapped, fsize);
-        fprintf(stderr, "header dimension exceeds safe bounds\n");
-        return 4;
-    }
-    uint64_t rem = (uint64_t)fsize - 64ULL;
-    if (q64 > rem / 8ULL) {
-        munmap(mapped, fsize);
-        fprintf(stderr, "header q overflow/mismatch\n");
-        return 4;
-    }
-    rem -= q64 * 8ULL;
-    if (n64 > rem / 28ULL) {
-        munmap(mapped, fsize);
-        fprintf(stderr, "header n overflow/mismatch\n");
-        return 4;
-    }
-    rem -= n64 * 20ULL;
-    uint64_t stride_x = n64 * 8ULL;
-    if (k64 > rem / stride_x || (rem % stride_x) != 0 || k64 * stride_x != rem) {
-        munmap(mapped, fsize);
-        fprintf(stderr, "header k*n overflow/mismatch\n");
-        return 4;
-    }
-    size_t n = (size_t)n64;
-    size_t k = (size_t)k64;
-    size_t q = (size_t)q64;
-    size_t g1 = (size_t)g1_64;
-    size_t g2 = (size_t)g2_64;
-    size_t gcl = (size_t)gcl_64;
-    size_t max_iters = (size_t)max_iters_64;
-
-    const double *taus = (const double *)(buf + 64);
-    const double *y_in = (const double *)(buf + 64 + q * 8);
-    const double *x_in = y_in + n;
-    const uint32_t *fe1_in = (const uint32_t *)(x_in + k * n);
-    const uint32_t *fe2_in = fe1_in + n;
-    const uint32_t *cl_in = fe2_in + n;
-
-    for (size_t qi = 0; qi < q; ++qi) {
-        if (!isfinite(taus[qi]) || taus[qi] <= 0.0 || taus[qi] >= 1.0) {
-            munmap(mapped, fsize);
-            fprintf(stderr, "invalid quantile tau\n");
-            return 4;
-        }
-    }
-    for (size_t i = 0; i < n; ++i) {
-        if (!isfinite(y_in[i])) {
-            munmap(mapped, fsize);
-            fprintf(stderr, "non-finite y\n");
-            return 4;
-        }
-        if (fe1_in[i] >= g1 || fe2_in[i] >= g2 || cl_in[i] >= gcl) {
-            munmap(mapped, fsize);
-            fprintf(stderr, "out-of-range FE or cluster ID\n");
-            return 4;
-        }
-    }
-    for (size_t idx = 0; idx < k * n; ++idx) {
-        if (!isfinite(x_in[idx])) {
-            munmap(mapped, fsize);
-            fprintf(stderr, "non-finite X\n");
-            return 4;
-        }
-    }
-
+static int run_kernel_once(
+    size_t n, size_t k, size_t q, size_t g1, size_t g2, size_t gcl, size_t max_iters,
+    const double *taus, const double *y_in, const double *x_in,
+    const uint32_t *fe1_in, const uint32_t *fe2_in, const uint32_t *cl_in,
+    int do_print
+) {
     // 1. Iterative cascading singleton dropping
     uint8_t *active = (uint8_t *)malloc(n);
     uint32_t *cnt1 = (uint32_t *)calloc(g1, sizeof(uint32_t));
@@ -286,7 +187,6 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < n; ++i) n_eff += active[i];
     if (n_eff < 3) {
         free(cnt2); free(cnt1); free(active);
-        munmap(mapped, fsize);
         fprintf(stderr, "fewer than 3 active observations\n");
         return 5;
     }
@@ -542,16 +442,18 @@ int main(int argc, char **argv) {
         }
     }
 
-    printf("N_EFF=%zu\n", n_eff);
-    printf("N_DROPPED=%zu\n", n_dropped);
-    printf("DF_A=%zu\n", df_a);
-    printf("DF_A_NN=%zu\n", df_a_nn);
-    printf("MAP_ITERS_LOC=%zu\n", map_iters_loc);
-    printf("MAP_ITERS_SCALE=%zu\n", map_iters_scale);
-    printf("BANDWIDTH=%.12f\n", bw);
-    for (size_t a = 0; a < k; ++a) {
-        printf("BETA_LOC_%zu=%.12f\n", a, beta_loc[a]);
-        printf("GAMMA_%zu=%.12f\n", a, gamma_scale[a]);
+    if (do_print) {
+        printf("N_EFF=%zu\n", n_eff);
+        printf("N_DROPPED=%zu\n", n_dropped);
+        printf("DF_A=%zu\n", df_a);
+        printf("DF_A_NN=%zu\n", df_a_nn);
+        printf("MAP_ITERS_LOC=%zu\n", map_iters_loc);
+        printf("MAP_ITERS_SCALE=%zu\n", map_iters_scale);
+        printf("BANDWIDTH=%.12f\n", bw);
+        for (size_t a = 0; a < k; ++a) {
+            printf("BETA_LOC_%zu=%.12f\n", a, beta_loc[a]);
+            printf("GAMMA_%zu=%.12f\n", a, gamma_scale[a]);
+        }
     }
 
     double scale_hc1 = (double)n_eff / (double)(n_eff - k - df_a);
@@ -603,15 +505,17 @@ int main(int argc, char **argv) {
             }
         }
 
-        printf("Q_%zu=%.12f\n", qi, qt);
-        printf("F_%zu=%.12f\n", qi, dens);
-        for (size_t a = 0; a < k; ++a) {
-            double bq = beta_loc[a] + qt * gamma_scale[a];
-            double se_h = sqrt(fmax(0.0, scale_hc1 * diag_hc1[a]));
-            double se_c = sqrt(fmax(0.0, scale_cl * diag_cl[a]));
-            printf("BETA_%zu_%zu=%.12f\n", qi, a, bq);
-            printf("SE_HC1_%zu_%zu=%.12f\n", qi, a, se_h);
-            printf("SE_CRV1_%zu_%zu=%.12f\n", qi, a, se_c);
+        if (do_print) {
+            printf("Q_%zu=%.12f\n", qi, qt);
+            printf("F_%zu=%.12f\n", qi, dens);
+            for (size_t a = 0; a < k; ++a) {
+                double bq = beta_loc[a] + qt * gamma_scale[a];
+                double se_h = sqrt(fmax(0.0, scale_hc1 * diag_hc1[a]));
+                double se_c = sqrt(fmax(0.0, scale_cl * diag_cl[a]));
+                printf("BETA_%zu_%zu=%.12f\n", qi, a, bq);
+                printf("SE_HC1_%zu_%zu=%.12f\n", qi, a, se_h);
+                printf("SE_CRV1_%zu_%zu=%.12f\n", qi, a, se_c);
+            }
         }
     }
 
@@ -625,6 +529,161 @@ int main(int argc, char **argv) {
     free(seen2); free(seen1); free(parent);
     free(cl_eff); free(fe2_eff); free(fe1_eff); free(cols);
     free(mapc); free(map2); free(map1); free(cnt2); free(cnt1); free(active);
-    munmap(mapped, fsize);
     return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        fprintf(stderr, "usage: %s <fixture.bin> [--iters N] [--warmup W]\n", argv[0]);
+        return 1;
+    }
+    size_t iters = 0;
+    size_t warmup = 2;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--iters") == 0 && i + 1 < argc) {
+            iters = (size_t)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--warmup") == 0 && i + 1 < argc) {
+            warmup = (size_t)strtoull(argv[++i], NULL, 10);
+        }
+    }
+
+    int fd = open(argv[1], O_RDONLY);
+    if (fd < 0) {
+        perror("open");
+        return 2;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 64) {
+        close(fd);
+        fprintf(stderr, "invalid or too small file\n");
+        return 2;
+    }
+    size_t fsize = (size_t)st.st_size;
+    void *mapped = mmap(NULL, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapped == MAP_FAILED) {
+        perror("mmap");
+        return 3;
+    }
+    const uint8_t *buf = (const uint8_t *)mapped;
+    if (memcmp(buf, MAGIC_STR, 8) != 0) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "invalid magic\n");
+        return 4;
+    }
+    uint64_t hdr[7];
+    memcpy(hdr, buf + 8, 56);
+    uint64_t n64 = hdr[0];
+    uint64_t k64 = hdr[1];
+    uint64_t q64 = hdr[2];
+    uint64_t g1_64 = hdr[3];
+    uint64_t g2_64 = hdr[4];
+    uint64_t gcl_64 = hdr[5];
+    uint64_t max_iters_64 = hdr[6];
+
+    const uint64_t MAX_CARD = (1ULL << 23);
+    const uint64_t MAX_K = 4096ULL;
+    if (n64 < 3 || k64 == 0 || q64 == 0 || g1_64 == 0 || g2_64 == 0 || gcl_64 == 0 || max_iters_64 == 0) {
+        munmap(mapped, fsize);
+        return 4;
+    }
+    if (k64 > MAX_K || g1_64 > MAX_CARD || g2_64 > MAX_CARD || gcl_64 > MAX_CARD ||
+        gcl_64 > (1ULL << 24) / k64) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header dimension exceeds safe bounds\n");
+        return 4;
+    }
+    uint64_t rem = (uint64_t)fsize - 64ULL;
+    if (q64 > rem / 8ULL) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header q overflow/mismatch\n");
+        return 4;
+    }
+    rem -= q64 * 8ULL;
+    if (n64 > rem / 28ULL) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header n overflow/mismatch\n");
+        return 4;
+    }
+    rem -= n64 * 20ULL;
+    uint64_t stride_x = n64 * 8ULL;
+    if (k64 > rem / stride_x || (rem % stride_x) != 0 || k64 * stride_x != rem) {
+        munmap(mapped, fsize);
+        fprintf(stderr, "header k*n overflow/mismatch\n");
+        return 4;
+    }
+    size_t n = (size_t)n64;
+    size_t k = (size_t)k64;
+    size_t q = (size_t)q64;
+    size_t g1 = (size_t)g1_64;
+    size_t g2 = (size_t)g2_64;
+    size_t gcl = (size_t)gcl_64;
+    size_t max_iters = (size_t)max_iters_64;
+
+    const double *taus = (const double *)(buf + 64);
+    const double *y_in = (const double *)(buf + 64 + q * 8);
+    const double *x_in = y_in + n;
+    const uint32_t *fe1_in = (const uint32_t *)(x_in + k * n);
+    const uint32_t *fe2_in = fe1_in + n;
+    const uint32_t *cl_in = fe2_in + n;
+
+    for (size_t qi = 0; qi < q; ++qi) {
+        if (!isfinite(taus[qi]) || taus[qi] <= 0.0 || taus[qi] >= 1.0) {
+            munmap(mapped, fsize);
+            fprintf(stderr, "invalid quantile tau\n");
+            return 4;
+        }
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if (!isfinite(y_in[i])) {
+            munmap(mapped, fsize);
+            fprintf(stderr, "non-finite y\n");
+            return 4;
+        }
+        if (fe1_in[i] >= g1 || fe2_in[i] >= g2 || cl_in[i] >= gcl) {
+            munmap(mapped, fsize);
+            fprintf(stderr, "out-of-range FE or cluster ID\n");
+            return 4;
+        }
+    }
+    for (size_t idx = 0; idx < k * n; ++idx) {
+        if (!isfinite(x_in[idx])) {
+            munmap(mapped, fsize);
+            fprintf(stderr, "non-finite X\n");
+            return 4;
+        }
+    }
+
+    int rc = 0;
+    if (iters == 0) {
+        rc = run_kernel_once(n, k, q, g1, g2, gcl, max_iters, taus, y_in, x_in, fe1_in, fe2_in, cl_in, 1);
+    } else {
+        for (size_t w = 0; w < warmup; ++w) {
+            rc = run_kernel_once(n, k, q, g1, g2, gcl, max_iters, taus, y_in, x_in, fe1_in, fe2_in, cl_in, 0);
+            if (rc != 0) break;
+        }
+        if (rc == 0) {
+            double *times = (double *)malloc(iters * sizeof(double));
+            for (size_t it = 0; it < iters; ++it) {
+                double t0 = now_ms();
+                int print_now = (it + 1 == iters) ? 1 : 0;
+                rc = run_kernel_once(n, k, q, g1, g2, gcl, max_iters, taus, y_in, x_in, fe1_in, fe2_in, cl_in, print_now);
+                double t1 = now_ms();
+                times[it] = t1 - t0;
+                if (rc != 0) break;
+            }
+            if (rc == 0) {
+                qsort(times, iters, sizeof(double), cmp_f64);
+                double med = (iters % 2 == 1) ? times[iters / 2] : 0.5 * (times[iters / 2 - 1] + times[iters / 2]);
+                printf("BENCH_MEDIAN_MS=%.6f\n", med);
+                printf("BENCH_MIN_MS=%.6f\n", times[0]);
+                printf("BENCH_MAX_MS=%.6f\n", times[iters - 1]);
+                printf("BENCH_ITERS=%zu\n", iters);
+            }
+            free(times);
+        }
+    }
+
+    munmap(mapped, fsize);
+    return rc;
 }

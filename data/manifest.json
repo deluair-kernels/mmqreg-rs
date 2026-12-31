@@ -1,5 +1,5 @@
 {
-  "format": "MMQREG01",
+  "format": "MMQREG01+CSV",
   "files": [
     {
       "file": "data/mmqreg_odd_1k.bin",
@@ -15,6 +15,21 @@
       "file": "data/mmqreg_scale_50k.bin",
       "size_bytes": 3400088,
       "sha256": "5d13026dc754498ca6c1d4515359f69dec9bb193207432af10d1b50ae13bb2c1"
+    },
+    {
+      "file": "data/nlswork.csv",
+      "size_bytes": 2152816,
+      "sha256": "3e735e3b3eec26affbfef061a3497747e74660640210bb312dec28e0cc6a59a4"
+    },
+    {
+      "file": "data/sipp1991_401k.csv",
+      "size_bytes": 510098,
+      "sha256": "d4d4a8a4a06f7ebf89b9b9b96139ef0c2ca31178be728770d6c747f8dc8f51c4"
+    },
+    {
+      "file": "data/chilean.csv",
+      "size_bytes": 248204,
+      "sha256": "ba3db35eed094522dbdb55332f3bd2ec0299dc903e11773f545356e7582470de"
     }
   ]
 }

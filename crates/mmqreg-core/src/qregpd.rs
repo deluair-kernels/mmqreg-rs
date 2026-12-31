@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use crate::error::{MmqregError, Result};
 use crate::linalg::{
-    cholesky_lower, invert_matrix, mat_mul, mat_vec_mul, norm_cdf, norm_pdf, sandwich,
+    chi2_sf, cholesky_lower, invert_matrix, mat_mul, mat_vec_mul, norm_cdf, norm_pdf, sandwich,
     silverman_bandwidth, solve_linear, two_sided_normal_p,
 };
 
@@ -109,10 +109,40 @@ pub struct QregpdResult {
     pub mcmc_accept_rate: Option<f64>,
     /// Max Gelman-Rubin R-hat across parameters (when `n_chains >= 2`).
     pub mcmc_rhat_max: Option<f64>,
+    /// Minimum Effective Sample Size (ESS) across parameters (when MCMC ran).
+    pub mcmc_ess_min: Option<f64>,
     /// Optional panel-cluster bootstrap SEs.
     pub boot_se: Option<Vec<f64>>,
+    /// Hansen J overidentification statistic (when `m_mom > p_tot`).
+    pub hansen_j: f64,
+    /// Hansen J p-value.
+    pub hansen_j_p: f64,
     /// Smoothing bandwidth used for GMM / Jacobian.
     pub bandwidth: f64,
+}
+
+/// Fit Powell (2022) `qregpd` across multiple quantiles `taus`.
+pub fn fit_qregpd_multi(
+    y: &[f64],
+    d_cols: &[Vec<f64>],
+    x_cols: &[Vec<f64>],
+    z_cols: &[Vec<f64>],
+    panel_id: &[u32],
+    taus: &[f64],
+    base_cfg: &QregpdConfig,
+) -> Result<Vec<QregpdResult>> {
+    if taus.is_empty() {
+        return Err(MmqregError::InvalidParameter(
+            "must provide at least one quantile tau".into(),
+        ));
+    }
+    let mut out = Vec::with_capacity(taus.len());
+    for &tau in taus {
+        let mut cfg = base_cfg.clone();
+        cfg.tau = tau;
+        out.push(fit_qregpd(y, d_cols, x_cols, z_cols, panel_id, &cfg)?);
+    }
+    Ok(out)
 }
 
 /// Fit Powell (2022) nonadditive fixed-effects panel quantile treatment effects (`qregpd`).
@@ -255,14 +285,15 @@ pub fn fit_qregpd(
     let h_final = (bw0 * (n as f64).powf(0.2 - 1.0 / 3.0)).max(bw0 * 0.25);
 
     // Run smoothed 2-step GMM (used either as final estimator or MCMC warm-start + weighting)
-    let (theta_smoothed, se_smoothed, omega_inv, _) =
+    let (theta_smoothed, se_smoothed, omega_inv, hansen_j, hansen_j_p) =
         run_smoothed_gmm(&panel_data, &theta_init, bw0, h_final)?;
 
-    let (theta, se, mcmc_mean, mcmc_median, mcmc_sd, mcmc_accept_rate, mcmc_rhat_max) =
+    let (theta, se, mcmc_mean, mcmc_median, mcmc_sd, mcmc_accept_rate, mcmc_rhat_max, mcmc_ess_min) =
         match cfg.solver {
             QregpdSolver::SmoothedGmm => (
                 theta_smoothed.clone(),
                 se_smoothed.clone(),
+                None,
                 None,
                 None,
                 None,
@@ -281,12 +312,7 @@ pub fn fit_qregpd(
                     cfg.seed,
                 )?;
                 let primary_theta = mcmc.mean.clone();
-                let primary_se = if matches!(cfg.solver, QregpdSolver::Both) {
-                    // Use conservative max(mcmc_sd, se_smoothed) or mcmc_sd
-                    mcmc.sd.clone()
-                } else {
-                    mcmc.sd.clone()
-                };
+                let primary_se = mcmc.sd.clone();
                 (
                     primary_theta,
                     primary_se,
@@ -295,6 +321,7 @@ pub fn fit_qregpd(
                     Some(mcmc.sd),
                     Some(mcmc.accept_rate),
                     Some(mcmc.rhat_max),
+                    Some(mcmc.ess_min),
                 )
             }
         };
@@ -339,7 +366,10 @@ pub fn fit_qregpd(
         mcmc_sd,
         mcmc_accept_rate,
         mcmc_rhat_max,
+        mcmc_ess_min,
         boot_se,
+        hansen_j,
+        hansen_j_p,
         bandwidth: h_final,
     })
 }
@@ -468,35 +498,32 @@ fn initial_panel_guess(p: &PanelPrepared<'_>) -> Result<Vec<f64>> {
     Ok(theta)
 }
 
-fn eval_exact_moments(p: &PanelPrepared<'_>, theta: &[f64]) -> (Vec<f64>, Vec<f64>) {
-    let m = p.m_mom;
-    let mut g_bar = vec![0.0_f64; m];
-    let mut unit_g = vec![0.0_f64; p.n_units * m];
-
-    for (cid, rows) in p.unit_rows.iter().enumerate() {
-        let ug = &mut unit_g[cid * m..(cid + 1) * m];
-        for &i in rows {
-            let mut fit = 0.0;
-            for (j, &tj) in theta.iter().enumerate().take(p.p_tot) {
-                fit += p.r_cols[j][i] * tj;
-            }
-            let ind = if p.y[i] <= fit { 1.0 } else { 0.0 };
-            for (a, uga) in ug.iter_mut().enumerate().take(p.m_within) {
-                *uga += p.w_dot[a][i] * ind;
-            }
-            if p.add_intercept {
-                ug[p.m_within] += ind - p.tau;
+/// Zero-allocation exact moment average evaluation for MCMC inner loop.
+fn eval_exact_moments_gbar_into(p: &PanelPrepared<'_>, theta: &[f64], g_bar: &mut [f64]) {
+    g_bar.fill(0.0);
+    let pt = p.p_tot;
+    let m_w = p.m_within;
+    let add_int = p.add_intercept;
+    let tau = p.tau;
+    for i in 0..p.n_obs {
+        let mut fit = 0.0;
+        for (j, &tj) in theta.iter().enumerate().take(pt) {
+            fit += p.r_cols[j][i] * tj;
+        }
+        let ind = if p.y[i] <= fit { 1.0 } else { 0.0 };
+        if ind != 0.0 {
+            for a in 0..m_w {
+                g_bar[a] += p.w_dot[a][i];
             }
         }
-        for a in 0..m {
-            g_bar[a] += ug[a];
+        if add_int {
+            g_bar[m_w] += ind - tau;
         }
     }
     let inv_u = 1.0 / (p.n_units as f64);
-    for v in &mut g_bar {
+    for v in g_bar.iter_mut() {
         *v *= inv_u;
     }
-    (g_bar, unit_g)
 }
 
 fn eval_smoothed_moments(
@@ -570,7 +597,7 @@ fn moment_outer_cov(unit_g: &[f64], n_units: usize, m: usize) -> Vec<f64> {
     s
 }
 
-type SmoothedGmmOut = (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
+type SmoothedGmmOut = (Vec<f64>, Vec<f64>, Vec<f64>, f64, f64);
 
 fn run_smoothed_gmm(
     p: &PanelPrepared<'_>,
@@ -600,7 +627,7 @@ fn run_smoothed_gmm(
         theta = solve_panel_gmm_lm(p, &theta, &w2, h_final)?;
     }
 
-    let (_, jac, ug_fin) = eval_smoothed_moments(p, &theta, h_final);
+    let (g_fin, jac, ug_fin) = eval_smoothed_moments(p, &theta, h_final);
     let s_fin = moment_outer_cov(&ug_fin, p.n_units, m);
     let w_eff = safe_invert_psd(&s_fin, m, &w2);
 
@@ -616,7 +643,16 @@ fn run_smoothed_gmm(
         .map(|j| (vcov[j * pt + j] / (p.n_units as f64)).max(1e-12).sqrt())
         .collect();
 
-    Ok((theta, se, w_eff, vcov))
+    let (hansen_j, hansen_j_p) = if m > pt {
+        let wg = mat_vec_mul(&w_eff, &g_fin, m, m);
+        let j_stat =
+            ((p.n_units as f64) * g_fin.iter().zip(wg).map(|(&a, b)| a * b).sum::<f64>()).max(0.0);
+        (j_stat, chi2_sf(j_stat, m - pt))
+    } else {
+        (0.0, 1.0)
+    };
+
+    Ok((theta, se, w_eff, hansen_j, hansen_j_p))
 }
 
 fn solve_panel_gmm_lm(
@@ -698,6 +734,7 @@ struct McmcSummary {
     sd: Vec<f64>,
     accept_rate: f64,
     rhat_max: f64,
+    ess_min: f64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -722,10 +759,18 @@ fn run_parallel_mcmc(
         init_cov[j * pt + j] = (step_scale * s) * (step_scale * s);
     }
 
-    let log_post = |th: &[f64]| -> f64 {
-        let (g_bar, _) = eval_exact_moments(p, th);
-        let wg = mat_vec_mul(omega_inv, &g_bar, m, m);
-        let q = g_bar.iter().zip(wg).map(|(&a, b)| a * b).sum::<f64>();
+    let log_post_buf = |th: &[f64], g_bar: &mut [f64]| -> f64 {
+        eval_exact_moments_gbar_into(p, th, g_bar);
+        let mut q = 0.0_f64;
+        for a in 0..m {
+            let ga = g_bar[a];
+            let row = &omega_inv[a * m..(a + 1) * m];
+            let mut s = 0.0;
+            for b in 0..m {
+                s += row[b] * g_bar[b];
+            }
+            q += ga * s;
+        }
         -0.5 * (p.n_units as f64) * q
     };
 
@@ -742,12 +787,17 @@ fn run_parallel_mcmc(
                         cur[j] += 0.25 * se_scale[j].max(1e-3) * rng.normal();
                     }
                 }
-                let mut cur_lp = log_post(&cur);
+                // Pre-allocated thread-local scratch buffers (ZERO per-step heap allocations)
+                let mut g_bar_buf = vec![0.0_f64; m];
+                let mut z_norm = vec![0.0_f64; pt];
+                let mut cand = vec![0.0_f64; pt];
+                let mut delta = vec![0.0_f64; pt];
+
+                let mut cur_lp = log_post_buf(&cur, &mut g_bar_buf);
                 let mut prop_cov = init_cov_ref.to_vec();
                 let mut prop_chol = cholesky_lower(&prop_cov, pt).unwrap_or_else(|_| vec_eye(pt));
                 let mut log_scale = 0.0_f64;
 
-                // Online Welford mean & covariance for Haario adaptation during burn-in
                 let mut w_mean = cur.clone();
                 let mut w_m2 = vec![0.0_f64; pt * pt];
                 let mut w_n = 1.0_f64;
@@ -758,23 +808,22 @@ fn run_parallel_mcmc(
 
                 for step in 0..total_steps {
                     let s_mult = log_scale.exp();
-                    let mut z_norm = vec![0.0_f64; pt];
                     for z in &mut z_norm {
                         *z = rng.normal();
                     }
-                    let mut cand = cur.clone();
                     for a in 0..pt {
                         let mut dz = 0.0;
+                        let row = &prop_chol[a * pt..=a * pt + a];
                         for b in 0..=a {
-                            dz += prop_chol[a * pt + b] * z_norm[b];
+                            dz += row[b] * z_norm[b];
                         }
-                        cand[a] += s_mult * dz;
+                        cand[a] = cur[a] + s_mult * dz;
                     }
-                    let cand_lp = log_post(&cand);
+                    let cand_lp = log_post_buf(&cand, &mut g_bar_buf);
                     let log_acc = cand_lp - cur_lp;
                     let accept = log_acc >= 0.0 || rng.uniform() < log_acc.exp();
                     if accept {
-                        cur = cand;
+                        cur.copy_from_slice(&cand);
                         cur_lp = cand_lp;
                         if step >= burn_in {
                             accepted_kept += 1;
@@ -787,17 +836,14 @@ fn run_parallel_mcmc(
                         log_scale = (log_scale + rate * (acc_ind - 0.234)).clamp(-6.0, 4.0);
 
                         w_n += 1.0;
-                        let mut delta = vec![0.0_f64; pt];
                         for j in 0..pt {
                             delta[j] = cur[j] - w_mean[j];
                             w_mean[j] += delta[j] / w_n;
                         }
                         for a in 0..pt {
-                            let d2 = cur[a] - w_mean[a];
                             for b in 0..pt {
                                 w_m2[a * pt + b] += delta[a] * (cur[b] - w_mean[b]);
                             }
-                            let _ = d2;
                         }
                         if step > 20 && step % 25 == 0 {
                             let fac = (2.38 * 2.38) / (pt as f64);
@@ -854,14 +900,15 @@ fn run_parallel_mcmc(
                 m2 += diff * diff;
             }
         }
-        col.sort_by(|a, b| a.total_cmp(b));
+        col.sort_unstable_by(f64::total_cmp);
         median[j] = crate::linalg::type7_quantile_sorted(&col, 0.5);
         sd[j] = (m2 / ((total_draws.saturating_sub(1)).max(1) as f64)).sqrt();
     }
 
-    // Gelman-Rubin R-hat
+    // Gelman-Rubin R-hat and Effective Sample Size (initial positive sequence)
     let mut rhat_max = 1.0_f64;
-    if chain_results.len() >= 2 && draws_per_chain >= 4 {
+    let mut ess_min = total_draws as f64;
+    if draws_per_chain >= 4 {
         let m_c = chain_results.len() as f64;
         let n_d = draws_per_chain as f64;
         for j in 0..pt {
@@ -874,21 +921,48 @@ fn run_parallel_mcmc(
                 w_var += cv;
             }
             w_var /= m_c;
-            let gm = chain_means.iter().sum::<f64>() / m_c;
-            let b_var = n_d
-                * chain_means
-                    .iter()
-                    .map(|&cm| (cm - gm) * (cm - gm))
-                    .sum::<f64>()
-                / (m_c - 1.0);
-            let var_hat = ((n_d - 1.0) / n_d) * w_var + b_var / n_d;
-            let rhat = if w_var > 1e-18 {
-                (var_hat / w_var).sqrt()
-            } else {
-                1.0
-            };
-            if rhat > rhat_max {
-                rhat_max = rhat;
+            if chain_results.len() >= 2 {
+                let gm = chain_means.iter().sum::<f64>() / m_c;
+                let b_var = n_d
+                    * chain_means
+                        .iter()
+                        .map(|&cm| (cm - gm) * (cm - gm))
+                        .sum::<f64>()
+                    / (m_c - 1.0);
+                let var_hat = ((n_d - 1.0) / n_d) * w_var + b_var / n_d;
+                let rhat = if w_var > 1e-18 {
+                    (var_hat / w_var).sqrt()
+                } else {
+                    1.0
+                };
+                if rhat > rhat_max {
+                    rhat_max = rhat;
+                }
+            }
+            // Compute average lag-k autocorrelation across chains for ESS
+            let max_lag = (draws_per_chain / 4).min(50);
+            let mut rho_sum = 0.0_f64;
+            if w_var > 1e-18 {
+                for lag in 1..=max_lag {
+                    let mut ac_sum = 0.0_f64;
+                    for (c_i, (draws, _)) in chain_results.iter().enumerate() {
+                        let cm = chain_means[c_i];
+                        let mut cov_k = 0.0_f64;
+                        for t in lag..draws_per_chain {
+                            cov_k += (draws[t][j] - cm) * (draws[t - lag][j] - cm);
+                        }
+                        ac_sum += (cov_k / ((draws_per_chain - lag) as f64)) / w_var;
+                    }
+                    let rho_k = ac_sum / m_c;
+                    if rho_k <= 0.0 {
+                        break;
+                    }
+                    rho_sum += rho_k;
+                }
+            }
+            let ess_j = (total_draws as f64) / (1.0 + 2.0 * rho_sum);
+            if ess_j < ess_min {
+                ess_min = ess_j;
             }
         }
     }
@@ -899,6 +973,7 @@ fn run_parallel_mcmc(
         sd,
         accept_rate: accept_sum / (chain_results.len() as f64),
         rhat_max,
+        ess_min,
     })
 }
 

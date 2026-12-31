@@ -120,6 +120,7 @@ def test_rust_core_purity_and_zero_leaks() -> None:
 
     leaks = []
     self_rel = pathlib.Path("tests/test_binary_hygiene.py")
+    ignored_names = {".prompt.txt", ".run.log", ".runner.sh", ".status", ".events.jsonl", ".last.md"}
     for p in ROOT.rglob("*"):
         if not p.is_file():
             continue
@@ -128,6 +129,8 @@ def test_rust_core_purity_and_zero_leaks() -> None:
             part in {".git", "target", "__pycache__", ".venv", ".pytest_cache", ".ruff_cache"}
             for part in rel.parts
         ):
+            continue
+        if p.name in ignored_names or p.name.endswith(".DONE") or p.suffix.lower() == ".log":
             continue
         if p.suffix.lower() not in TEXT_SUFFIXES:
             continue

@@ -355,3 +355,179 @@ fn test_binfmt_rejects_bad_magic() {
     assert!(err.is_err());
     let _ = run_bench_bin;
 }
+
+#[test]
+fn test_sota_v2_vce_suite_and_scale_policies() {
+    use mmqreg_core::{fit_mmqreg_with_options, MmqregOptions, ScalePolicy};
+
+    let mut rng = SplitMix(909);
+    let n = 600;
+    let g1 = 30u32;
+    let g2 = 10u32;
+    let mut fe1 = Vec::with_capacity(n);
+    let mut fe2 = Vec::with_capacity(n);
+    let mut cl = Vec::with_capacity(n);
+    let mut x1 = Vec::with_capacity(n);
+    let mut x2 = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let f1 = (i as u32 * 5) % g1;
+        let f2 = (i as u32 * 3) % g2;
+        fe1.push(f1);
+        fe2.push(f2);
+        cl.push(f1);
+        let v1 = rng.normal();
+        let v2 = rng.normal();
+        x1.push(v1);
+        x2.push(v2);
+        let sig = 0.8 + 0.15 * v1.tanh();
+        y.push(1.0 + 1.2 * v1 - 0.5 * v2 + 0.2 * (f1 as f64 / 30.0) + sig * rng.normal());
+    }
+    let taus = [0.25, 0.5, 0.75];
+
+    for vce in [
+        VceKind::Hc0,
+        VceKind::Hc1,
+        VceKind::Hc2,
+        VceKind::Hc3,
+        VceKind::Cluster1,
+        VceKind::Crv3,
+        VceKind::Hac,
+        VceKind::Bootstrap,
+    ] {
+        let opts = MmqregOptions {
+            vce,
+            boot_reps: 30,
+            threads: 2,
+            ..MmqregOptions::default()
+        };
+        let res = fit_mmqreg_with_options(
+            &y,
+            &[x1.clone(), x2.clone()],
+            &[fe1.clone(), fe2.clone()],
+            &[cl.clone()],
+            None,
+            &taus,
+            &opts,
+        )
+        .expect("VCE mode should succeed");
+        assert_eq!(res.n_quantile_crossings, 0);
+        assert!(res.condition_number.is_finite() && res.condition_number >= 1.0);
+        assert_eq!(res.pseudo_r1.len(), 3);
+        for &se in &res.se_q {
+            assert!(se.is_finite() && se > 0.0, "non-positive SE under {vce:?}");
+        }
+    }
+
+    // Inject extreme outlier causing negative fitted scale; verify DropNonPositive and ClipPositive recover cleanly
+    let mut y_bad = y.clone();
+    let mut x_bad = x1.clone();
+    x_bad[0] = 18.0;
+    y_bad[0] = 22.6;
+    x_bad[1] = -18.0;
+    y_bad[1] = -5.0;
+    let strict_res = fit_mmqreg_with_options(
+        &y_bad,
+        &[x_bad.clone()],
+        &[],
+        &[],
+        None,
+        &[0.5],
+        &MmqregOptions {
+            scale_policy: ScalePolicy::Strict,
+            ..MmqregOptions::default()
+        },
+    );
+    assert!(strict_res.is_err());
+
+    let drop_res = fit_mmqreg_with_options(
+        &y_bad,
+        &[x_bad.clone()],
+        &[],
+        &[],
+        None,
+        &[0.5],
+        &MmqregOptions {
+            scale_policy: ScalePolicy::DropNonPositive,
+            ..MmqregOptions::default()
+        },
+    )
+    .expect("DropNonPositive should trim negative-scale rows");
+    assert!(drop_res.n_nonpos_scale >= 1);
+    assert!(drop_res.min_scale > 0.0);
+
+    let clip_res = fit_mmqreg_with_options(
+        &y_bad,
+        &[x_bad],
+        &[],
+        &[],
+        None,
+        &[0.5],
+        &MmqregOptions {
+            scale_policy: ScalePolicy::ClipPositive(1e-3),
+            ..MmqregOptions::default()
+        },
+    )
+    .expect("ClipPositive should floor negative-scale rows");
+    assert!(clip_res.n_nonpos_scale >= 1);
+    assert!(clip_res.min_scale >= 1e-3 - 1e-12);
+}
+
+#[test]
+fn test_csv_missing_values_json_and_scale_invariance() {
+    use mmqreg_core::CsvTable;
+
+    let csv_txt = "y,x_big,x_bin,fe\n1.0,100000.0,0,1\n.,200000.0,1,1\n2.5,150000.0,1,1\nNA,120000.0,0,2\n3.0,300000.0,0,2\n4.2,250000.0,1,2\n";
+    let tbl = CsvTable::parse_csv(csv_txt).expect("parse csv");
+    let (rows, dropped) = tbl
+        .complete_row_indices(&["y", "x_big", "x_bin"], &["fe"])
+        .expect("complete rows");
+    assert_eq!(dropped, 2);
+    assert_eq!(rows, vec![0, 2, 4, 5]);
+
+    // Test JSON row-array and column-object ingestion
+    let json_rows = r#"[{"y": 1.0, "x": 2.0, "id": "a"}, {"y": null, "x": 3.0, "id": "a"}, {"y": 4.0, "x": 5.0, "id": "b"}]"#;
+    let j1 = CsvTable::parse_json(json_rows).expect("parse json rows");
+    let (jrows, jdrop) = j1
+        .complete_row_indices(&["y", "x"], &["id"])
+        .expect("json complete");
+    assert_eq!(jdrop, 1);
+    assert_eq!(jrows, vec![0, 2]);
+
+    let json_cols = r#"{"y": [1.0, 2.0, 3.0], "x": [4.0, 5.0, 6.0]}"#;
+    let j2 = CsvTable::parse_json(json_cols).expect("parse json cols");
+    assert_eq!(j2.n_rows, 3);
+    assert_eq!(j2.get_f64("x").expect("x"), vec![4.0, 5.0, 6.0]);
+
+    // Scale invariance: regressor spanning 1e5 alongside 0/1 indicator + rank-deficient duplicate column
+    let mut rng = SplitMix(1234);
+    let n = 400;
+    let mut x_big = Vec::with_capacity(n);
+    let mut x_bin = Vec::with_capacity(n);
+    let mut x_dup = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    for i in 0..n {
+        let big = 50_000.0 + 20_000.0 * rng.normal();
+        let bin = if i % 2 == 0 { 1.0 } else { 0.0 };
+        x_big.push(big);
+        x_bin.push(bin);
+        x_dup.push(2.0 * big);
+        y.push(10.0 + 1e-4 * big + 2.5 * bin + (1.0 + 0.1 * bin) * rng.normal());
+    }
+    let res = fit_mmqreg(
+        &y,
+        &[x_big, x_bin, x_dup],
+        &[],
+        &[],
+        None,
+        &[0.5],
+        KernelKind::Gaussian,
+        BandwidthRule::Silverman,
+        VceKind::Hc1,
+        true,
+    )
+    .expect("equilibrated pivoted QR should drop collinear duplicate without failing on scale");
+    assert_eq!(res.k_kept, 3); // x_big, x_bin, intercept (x_dup dropped)
+    assert!((res.beta_loc[0] - 1e-4).abs() < 2e-5);
+    assert!((res.beta_loc[1] - 2.5).abs() < 0.25);
+}

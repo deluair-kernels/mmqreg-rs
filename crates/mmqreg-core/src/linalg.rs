@@ -2,7 +2,8 @@
 
 use crate::error::{MmqregError, Result};
 
-/// Solve `A * X = B` for `k x k` matrix `A` (row-major) and `k x rhs` `B` via partial-pivot Gauss-Jordan.
+/// Solve `A * X = B` for `k x k` matrix `A` (row-major) and `k x rhs` `B` via
+/// row/column-equilibrated partial-pivot Gauss-Jordan elimination (scale-invariant across orders of magnitude).
 pub(crate) fn solve_linear(a: &[f64], b: &[f64], k: usize, rhs: usize) -> Result<Vec<f64>> {
     if k == 0 {
         return Ok(Vec::new());
@@ -15,14 +16,51 @@ pub(crate) fn solve_linear(a: &[f64], b: &[f64], k: usize, rhs: usize) -> Result
     let mut mat = a.to_vec();
     let mut out = b.to_vec();
 
-    let mut max_diag = 0.0_f64;
-    for i in 0..k {
-        let d = mat[i * k + i].abs();
-        if d > max_diag {
-            max_diag = d;
+    // Row equilibration: scale each row by its infinity norm
+    let mut col_scale = vec![1.0_f64; k];
+    for r in 0..k {
+        let mut rmax = 0.0_f64;
+        for c in 0..k {
+            let v = mat[r * k + c].abs();
+            if v > rmax {
+                rmax = v;
+            }
+        }
+        if !rmax.is_finite() || rmax <= 1e-30 {
+            return Err(MmqregError::NumericalFailure(format!(
+                "zero or non-finite row {r} in solve_linear"
+            )));
+        }
+        let inv_r = 1.0 / rmax;
+        for c in 0..k {
+            mat[r * k + c] *= inv_r;
+        }
+        for c in 0..rhs {
+            out[r * rhs + c] *= inv_r;
         }
     }
-    let piv_tol = (1e-11 * max_diag).max(1e-14);
+    // Column equilibration on row-scaled matrix
+    for c in 0..k {
+        let mut cmax = 0.0_f64;
+        for r in 0..k {
+            let v = mat[r * k + c].abs();
+            if v > cmax {
+                cmax = v;
+            }
+        }
+        if !cmax.is_finite() || cmax <= 1e-30 {
+            return Err(MmqregError::NumericalFailure(format!(
+                "zero or non-finite column {c} in solve_linear"
+            )));
+        }
+        let inv_c = 1.0 / cmax;
+        col_scale[c] = inv_c;
+        for r in 0..k {
+            mat[r * k + c] *= inv_c;
+        }
+    }
+
+    let piv_tol = 1e-12_f64;
 
     for col in 0..k {
         let mut piv_row = col;
@@ -36,7 +74,7 @@ pub(crate) fn solve_linear(a: &[f64], b: &[f64], k: usize, rhs: usize) -> Result
         }
         if !max_val.is_finite() || max_val <= piv_tol {
             return Err(MmqregError::NumericalFailure(format!(
-                "singular matrix at pivot column {col} (max_val={max_val:.3e})"
+                "singular matrix at pivot column {col} (scaled max_val={max_val:.3e})"
             )));
         }
         if piv_row != col {
@@ -70,6 +108,12 @@ pub(crate) fn solve_linear(a: &[f64], b: &[f64], k: usize, rhs: usize) -> Result
             }
         }
     }
+    for r in 0..k {
+        let sc = col_scale[r];
+        for c in 0..rhs {
+            out[r * rhs + c] *= sc;
+        }
+    }
     Ok(out)
 }
 
@@ -82,14 +126,14 @@ pub(crate) fn invert_matrix(a: &[f64], k: usize) -> Result<Vec<f64>> {
     solve_linear(a, &eye, k, k)
 }
 
-/// Cholesky lower-triangular factor `L` (`A = L L'`) for symmetric PD `k x k` matrix `A`.
-pub(crate) fn cholesky_lower(a: &[f64], k: usize) -> Result<Vec<f64>> {
-    if a.len() != k * k {
+/// Cholesky lower-triangular factor `L` (`A = L L'`) into pre-allocated buffer `l`.
+pub(crate) fn cholesky_lower_into(a: &[f64], k: usize, l: &mut [f64]) -> Result<()> {
+    if a.len() != k * k || l.len() != k * k {
         return Err(MmqregError::InvalidInput(
             "cholesky dimension mismatch".into(),
         ));
     }
-    let mut l = vec![0.0_f64; k * k];
+    l.fill(0.0);
     for i in 0..k {
         for j in 0..=i {
             let mut sum = a[i * k + j];
@@ -108,54 +152,164 @@ pub(crate) fn cholesky_lower(a: &[f64], k: usize) -> Result<Vec<f64>> {
             }
         }
     }
+    Ok(())
+}
+
+/// Cholesky lower-triangular factor `L` (`A = L L'`) for symmetric PD `k x k` matrix `A`.
+pub(crate) fn cholesky_lower(a: &[f64], k: usize) -> Result<Vec<f64>> {
+    let mut l = vec![0.0_f64; k * k];
+    cholesky_lower_into(a, k, &mut l)?;
     Ok(l)
 }
 
-/// Identify non-collinear column indices from a `k x k` Gram matrix `X'X` via pivoted Cholesky.
-pub(crate) fn identify_full_rank_cols(xtx: &[f64], k: usize, tol: f64) -> Vec<usize> {
-    if k == 0 {
-        return Vec::new();
-    }
-    let mut diag = vec![0.0; k];
-    let mut max_diag = 0.0_f64;
+/// Solve `(L L') x = b` in place given lower-triangular `L` (size `k x k`). Zero heap allocations.
+pub(crate) fn cholesky_solve_into(l: &[f64], b: &[f64], k: usize, out: &mut [f64]) {
     for i in 0..k {
-        diag[i] = xtx[i * k + i].max(0.0);
-        if diag[i] > max_diag {
-            max_diag = diag[i];
+        let mut s = b[i];
+        let row = &l[i * k..i * k + i];
+        for j in 0..i {
+            s -= row[j] * out[j];
         }
+        out[i] = s / l[i * k + i];
     }
-    if max_diag <= 1e-20 || !max_diag.is_finite() {
-        return Vec::new();
-    }
-    let mut l_mat = vec![0.0; k * k];
-    let mut keep = Vec::new();
-    for j in 0..k {
-        let mut s = xtx[j * k + j];
-        for &p in &keep {
-            let v = l_mat[j * k + p];
-            s -= v * v;
+    for i in (0..k).rev() {
+        let mut s = out[i];
+        for j in (i + 1)..k {
+            s -= l[j * k + i] * out[j];
         }
-        let scale = diag[j].max(max_diag * 1e-12).max(1e-20);
-        if s > tol * scale && s.is_finite() {
-            let d = s.sqrt();
-            l_mat[j * k + j] = d;
-            for i in (j + 1)..k {
-                let mut dot = xtx[i * k + j];
-                for &p in &keep {
-                    dot -= l_mat[i * k + p] * l_mat[j * k + p];
-                }
-                l_mat[i * k + j] = dot / d;
-            }
-            keep.push(j);
-        }
+        out[i] = s / l[i * k + i];
     }
-    keep
 }
 
-/// Project a symmetric `k x k` matrix onto the PSD cone via Jacobi eigendecomposition.
-pub(crate) fn project_psd(mat: &[f64], k: usize) -> Vec<f64> {
+/// Column-pivoted Householder QR rank detection directly on `X` (`k` columns of length `n`),
+/// operating on `kappa(X)` instead of `kappa(X'X) = kappa(X)^2`.
+/// Returns `(kept_original_indices_sorted, estimated_condition_number)`.
+pub(crate) fn pivoted_qr_full_rank(
+    x_cols: &[Vec<f64>],
+    weights: Option<&[f64]>,
+    tol: f64,
+) -> (Vec<usize>, f64) {
+    let k = x_cols.len();
     if k == 0 {
-        return Vec::new();
+        return (Vec::new(), 1.0);
+    }
+    let n = x_cols[0].len();
+    if n == 0 {
+        return (Vec::new(), f64::INFINITY);
+    }
+
+    // Build unit-norm equilibrated columns so rank detection is invariant to regressor units
+    let mut work: Vec<Vec<f64>> = Vec::with_capacity(k);
+    let mut perm: Vec<usize> = Vec::with_capacity(k);
+    let mut col_norms_sq: Vec<f64> = Vec::with_capacity(k);
+    for (orig_j, col) in x_cols.iter().enumerate() {
+        let mut c: Vec<f64> = match weights {
+            Some(w) => col
+                .iter()
+                .zip(w)
+                .map(|(&xi, &wi)| xi * wi.max(0.0).sqrt())
+                .collect(),
+            None => col.clone(),
+        };
+        let nsq: f64 = c.iter().map(|&v| v * v).sum();
+        let nrm = nsq.sqrt();
+        if !nrm.is_finite() || nrm <= 1e-15 {
+            continue;
+        }
+        let inv = 1.0 / nrm;
+        for v in &mut c {
+            *v *= inv;
+        }
+        work.push(c);
+        perm.push(orig_j);
+        col_norms_sq.push(1.0);
+    }
+
+    let k_nz = work.len();
+    if k_nz == 0 {
+        return (Vec::new(), f64::INFINITY);
+    }
+
+    let max_rank = k_nz.min(n);
+    let mut r_diag_abs: Vec<f64> = Vec::with_capacity(max_rank);
+    let mut kept: Vec<usize> = Vec::with_capacity(max_rank);
+    let r_tol = tol;
+
+    for step in 0..max_rank {
+        // Choose remaining column with largest residual 2-norm
+        let mut piv = step;
+        let mut best_sq = col_norms_sq[step];
+        for (j, &sq) in col_norms_sq.iter().enumerate().take(k_nz).skip(step + 1) {
+            if sq > best_sq {
+                best_sq = sq;
+                piv = j;
+            }
+        }
+        if !best_sq.is_finite() || best_sq.sqrt() <= r_tol {
+            break;
+        }
+        if piv != step {
+            work.swap(step, piv);
+            perm.swap(step, piv);
+            col_norms_sq.swap(step, piv);
+        }
+
+        // Compute Householder vector v for work[step][step..n]
+        let x0 = work[step][step];
+        let mut tail_sq = 0.0_f64;
+        for &v in &work[step][(step + 1)..n] {
+            tail_sq += v * v;
+        }
+        let norm = (x0 * x0 + tail_sq).sqrt();
+        if !norm.is_finite() || norm <= r_tol {
+            break;
+        }
+        r_diag_abs.push(norm);
+        kept.push(perm[step]);
+
+        let sign = if x0 >= 0.0 { 1.0 } else { -1.0 };
+        let u0 = x0 + sign * norm;
+        let mut v_norm_sq = u0 * u0 + tail_sq;
+        if v_norm_sq <= 1e-30 {
+            continue;
+        }
+        let beta = 2.0 / v_norm_sq;
+        work[step][step] = u0;
+
+        // Apply reflection to remaining columns (step+1..k) and update residual norms
+        let (left, right) = work.split_at_mut(step + 1);
+        let v_col = &left[step][step..n];
+        for (offset, col) in right.iter_mut().enumerate() {
+            let mut dot = 0.0_f64;
+            for (vi, &ci) in v_col.iter().zip(&col[step..n]) {
+                dot += vi * ci;
+            }
+            let scale = beta * dot;
+            for (vi, ci) in v_col.iter().zip(&mut col[step..n]) {
+                *ci -= scale * vi;
+            }
+            // Recompute exact tail squared norm to avoid catastrophic cancellation
+            let mut rem_sq = 0.0_f64;
+            for &val in &col[(step + 1)..n] {
+                rem_sq += val * val;
+            }
+            col_norms_sq[step + 1 + offset] = rem_sq;
+        }
+        let _ = &mut v_norm_sq;
+    }
+
+    kept.sort_unstable();
+    let cond = match (r_diag_abs.first(), r_diag_abs.last()) {
+        (Some(&hi), Some(&lo)) if lo > 0.0 => hi / lo,
+        _ => f64::INFINITY,
+    };
+    (kept, cond)
+}
+
+/// Symmetric Jacobi eigendecomposition: returns `(eigenvalues, eigenvectors_row_major_cols)`.
+pub(crate) fn symmetric_eigen(mat: &[f64], k: usize) -> (Vec<f64>, Vec<f64>) {
+    if k == 0 {
+        return (Vec::new(), Vec::new());
     }
     let mut a = vec![0.0; k * k];
     for i in 0..k {
@@ -218,10 +372,88 @@ pub(crate) fn project_psd(mat: &[f64], k: usize) -> Vec<f64> {
             v[r * k + q] = s * vrp + c * vrq;
         }
     }
+    let evals: Vec<f64> = (0..k).map(|d| a[d * k + d]).collect();
+    (evals, v)
+}
 
-    let mut out = vec![0.0; k * k];
+/// Moore-Penrose pseudoinverse of a symmetric `k x k` matrix via Jacobi SVD/eigendecomposition.
+/// Returns `(pinv, numerical_rank)`.
+pub(crate) fn pinv_symmetric(mat: &[f64], k: usize, rtol: f64) -> (Vec<f64>, usize) {
+    if k == 0 {
+        return (Vec::new(), 0);
+    }
+    let (evals, v) = symmetric_eigen(mat, k);
+    let max_ev = evals.iter().map(|e| e.abs()).fold(0.0_f64, f64::max);
+    let cutoff = (max_ev * rtol).max(1e-15);
+    let mut out = vec![0.0_f64; k * k];
+    let mut rank = 0usize;
     for d in 0..k {
-        let lam = a[d * k + d].max(0.0);
+        let lam = evals[d];
+        if lam.abs() <= cutoff || !lam.is_finite() {
+            continue;
+        }
+        rank += 1;
+        let inv_lam = 1.0 / lam;
+        for i in 0..k {
+            let vi = v[i * k + d] * inv_lam;
+            for j in 0..k {
+                out[i * k + j] += vi * v[j * k + d];
+            }
+        }
+    }
+    (out, rank)
+}
+
+/// Identify non-collinear column indices from a `k x k` Gram matrix `X'X` via pivoted Cholesky.
+pub(crate) fn identify_full_rank_cols(xtx: &[f64], k: usize, tol: f64) -> Vec<usize> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let mut diag = vec![0.0; k];
+    let mut max_diag = 0.0_f64;
+    for i in 0..k {
+        diag[i] = xtx[i * k + i].max(0.0);
+        if diag[i] > max_diag {
+            max_diag = diag[i];
+        }
+    }
+    if max_diag <= 1e-20 || !max_diag.is_finite() {
+        return Vec::new();
+    }
+    let mut l_mat = vec![0.0; k * k];
+    let mut keep = Vec::new();
+    for j in 0..k {
+        let mut s = xtx[j * k + j];
+        for &p in &keep {
+            let v = l_mat[j * k + p];
+            s -= v * v;
+        }
+        let scale = diag[j].max(max_diag * 1e-12).max(1e-20);
+        if s > tol * scale && s.is_finite() {
+            let d = s.sqrt();
+            l_mat[j * k + j] = d;
+            for i in (j + 1)..k {
+                let mut dot = xtx[i * k + j];
+                for &p in &keep {
+                    dot -= l_mat[i * k + p] * l_mat[j * k + p];
+                }
+                l_mat[i * k + j] = dot / d;
+            }
+            keep.push(j);
+        }
+    }
+    keep
+}
+
+/// Project a symmetric `k x k` matrix onto the PSD cone via Jacobi eigendecomposition.
+pub(crate) fn project_psd(mat: &[f64], k: usize) -> Vec<f64> {
+    if k == 0 {
+        return Vec::new();
+    }
+    let (evals, v) = symmetric_eigen(mat, k);
+    let mut out = vec![0.0; k * k];
+    for (d, &ev) in evals.iter().enumerate() {
+        let lam = ev.max(0.0);
         if lam == 0.0 {
             continue;
         }
@@ -621,7 +853,7 @@ pub(crate) fn qr_primal_dual(
         )));
     }
 
-    // Scale rows by w_i (default 1.0)
+    // Scale rows by w_i (default 1.0) and equilibrate columns of X and y for numerical conditioning
     let mut yw = vec![0.0_f64; n];
     let mut xw: Vec<Vec<f64>> = vec![vec![0.0_f64; n]; p];
     match weights {
@@ -638,6 +870,29 @@ pub(crate) fn qr_primal_dual(
             yw.copy_from_slice(y);
             for j in 0..p {
                 xw[j].copy_from_slice(&x_cols[j]);
+            }
+        }
+    }
+    let y_scale = {
+        let rms = (yw.iter().map(|&v| v * v).sum::<f64>() / (n as f64)).sqrt();
+        if rms.is_finite() && rms > 1e-12 {
+            rms
+        } else {
+            1.0
+        }
+    };
+    let inv_y_scale = 1.0 / y_scale;
+    for v in &mut yw {
+        *v *= inv_y_scale;
+    }
+    let mut col_scales = vec![1.0_f64; p];
+    for j in 0..p {
+        let rms = (xw[j].iter().map(|&v| v * v).sum::<f64>() / (n as f64)).sqrt();
+        if rms.is_finite() && rms > 1e-12 {
+            col_scales[j] = rms;
+            let inv_s = 1.0 / rms;
+            for v in &mut xw[j] {
+                *v *= inv_s;
             }
         }
     }
@@ -694,7 +949,10 @@ pub(crate) fn qr_primal_dual(
 
     let mut d_diag = vec![0.0_f64; n];
     let mut xdx = vec![0.0_f64; p * p];
+    let mut xdx_chol = vec![0.0_f64; p * p];
     let mut xdr = vec![0.0_f64; p];
+    let mut dbeta_aff = vec![0.0_f64; p];
+    let mut dbeta = vec![0.0_f64; p];
     let mut tmp_vec = vec![0.0_f64; n];
     let mut rd = vec![0.0_f64; p];
     let mut rp = vec![0.0_f64; n];
@@ -739,28 +997,36 @@ pub(crate) fn qr_primal_dual(
             d_diag[i] = 1.0 / denom.max(1e-30);
         }
 
-        // Factor X' D X
+        // Factor SPD X' D X in place via Cholesky (zero heap allocations)
         xdx.fill(0.0);
         for j1 in 0..p {
+            let c1 = &xw[j1];
             for j2 in j1..p {
+                let c2 = &xw[j2];
                 let mut sum = 0.0;
-                for (di, (&x1, &x2)) in d_diag.iter().zip(xw[j1].iter().zip(&xw[j2])).take(n) {
-                    sum += di * x1 * x2;
+                for i in 0..n {
+                    sum += d_diag[i] * c1[i] * c2[i];
                 }
                 xdx[j1 * p + j2] = sum;
                 xdx[j2 * p + j1] = sum;
             }
         }
-        let xdx_inv = match invert_matrix(&xdx, p) {
-            Ok(inv) => inv,
-            Err(_) => {
-                // Add slight diagonal ridge if ill-conditioned at extreme boundary
-                for j in 0..p {
-                    xdx[j * p + j] += 1e-10;
-                }
-                invert_matrix(&xdx, p)?
+        if cholesky_lower_into(&xdx, p, &mut xdx_chol).is_err() {
+            let mut max_d = 0.0_f64;
+            for j in 0..p {
+                max_d = max_d.max(xdx[j * p + j].abs());
             }
-        };
+            let ridge = (max_d * 1e-10).max(1e-10);
+            for j in 0..p {
+                xdx[j * p + j] += ridge;
+            }
+            if cholesky_lower_into(&xdx, p, &mut xdx_chol).is_err() {
+                for j in 0..p {
+                    xdx[j * p + j] += (max_d * 1e-6).max(1e-6);
+                }
+                cholesky_lower_into(&xdx, p, &mut xdx_chol)?;
+            }
+        }
 
         // Affine step (c1 = -a*z, c2 = -s*w)
         for i in 0..n {
@@ -770,12 +1036,13 @@ pub(crate) fn qr_primal_dual(
         }
         for j in 0..p {
             let mut sum = 0.0;
+            let cj = &xw[j];
             for i in 0..n {
-                sum += d_diag[i] * xw[j][i] * tmp_vec[i];
+                sum += d_diag[i] * cj[i] * tmp_vec[i];
             }
             xdr[j] = sum - rd[j];
         }
-        let dbeta_aff = mat_vec_mul(&xdx_inv, &xdr, p, p);
+        cholesky_solve_into(&xdx_chol, &xdr, p, &mut dbeta_aff);
         for i in 0..n {
             let mut xdb = 0.0;
             for j in 0..p {
@@ -808,12 +1075,13 @@ pub(crate) fn qr_primal_dual(
         }
         for j in 0..p {
             let mut sum = 0.0;
+            let cj = &xw[j];
             for i in 0..n {
-                sum += d_diag[i] * xw[j][i] * tmp_vec[i];
+                sum += d_diag[i] * cj[i] * tmp_vec[i];
             }
             xdr[j] = sum - rd[j];
         }
-        let dbeta = mat_vec_mul(&xdx_inv, &xdr, p, p);
+        cholesky_solve_into(&xdx_chol, &xdr, p, &mut dbeta);
         for i in 0..n {
             let mut xdb = 0.0;
             for j in 0..p {
@@ -842,6 +1110,9 @@ pub(crate) fn qr_primal_dual(
         }
     }
 
+    for j in 0..p {
+        beta[j] = beta[j] * y_scale / col_scales[j];
+    }
     Ok(beta)
 }
 

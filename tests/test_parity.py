@@ -351,3 +351,67 @@ def test_malformed_and_truncated_input_guards(tmp_path: pathlib.Path) -> None:
             assert proc.returncode > 0, (
                 f"{binary_cmd} crashed/accepted overflow header {name} (rc={proc.returncode})"
             )
+
+
+def test_real_nlswork_parity_rust_vs_r_fixest() -> None:
+    nls_csv = ROOT / "data" / "nlswork.csv"
+    assert nls_csv.is_file()
+    rust_out = json.loads(
+        subprocess.check_output(
+            [
+                str(RUST_BIN),
+                "mmqreg",
+                "--input",
+                str(nls_csv),
+                "--y",
+                "ln_wage",
+                "--x",
+                "ttl_exp,tenure,msp,south,not_smsa",
+                "--fe",
+                "ind_code,year",
+                "--cluster",
+                "idcode",
+                "--taus",
+                "0.1,0.5,0.9",
+                "--vce",
+                "crv1",
+            ],
+            text=True,
+        )
+    )
+    assert rust_out["n_raw_rows"] == 28534
+    assert rust_out["n_missing_dropped"] == 793
+    assert rust_out["n_eff"] == 27741
+    assert rust_out["n_quantile_crossings"] == 0
+
+    r_out = subprocess.check_output(
+        [
+            "Rscript",
+            "-e",
+            f"""
+            suppressPackageStartupMessages(library(fixest))
+            df <- read.csv("{nls_csv}")
+            cols <- c("ln_wage", "ttl_exp", "tenure", "msp", "south", "not_smsa", "ind_code", "year", "idcode")
+            df <- df[complete.cases(df[, cols]), ]
+            m_loc <- feols(ln_wage ~ ttl_exp + tenure + msp + south + not_smsa | ind_code + year, data=df, fixef.tol=1e-11)
+            e1 <- resid(m_loc)
+            df$abs_e1 <- abs(e1)
+            m_sc <- feols(abs_e1 ~ ttl_exp + tenure + msp + south + not_smsa | ind_code + year, data=df, fixef.tol=1e-11)
+            e2 <- resid(m_sc)
+            sig <- df$abs_e1 - e2
+            u <- e1 / sig
+            q50 <- as.numeric(quantile(u, 0.5, type=7))
+            b_loc <- coef(m_loc)
+            g_sc <- coef(m_sc)
+            for (j in seq_along(b_loc)) {{
+              cat(sprintf("BL_%d=%.12f\\nGS_%d=%.12f\\nBQ50_%d=%.12f\\n", j-1, b_loc[j], j-1, g_sc[j], j-1, b_loc[j] + q50*g_sc[j]))
+            }}
+            """,
+        ],
+        text=True,
+    )
+    r_kv = parse_kv(r_out)
+    for j in range(5):
+        assert abs(rust_out["beta_loc"][j] - r_kv[f"BL_{j}"]) <= 1e-10
+        assert abs(rust_out["gamma_scale"][j] - r_kv[f"GS_{j}"]) <= 1e-10
+        assert abs(rust_out["beta_q"][5 + j] - r_kv[f"BQ50_{j}"]) <= 1e-10
